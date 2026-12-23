@@ -2,7 +2,7 @@
 
 Multi-dialect SQL static analysis plugin for [CodeGraphy](https://codegraphy.dev). It indexes Oracle PL/SQL, SQL Server T-SQL, and PostgreSQL / Amazon Aurora PL/pgSQL so agents can trace tables, views, routines, packages, and triggers without dumping entire scripts into context.
 
-The parser is self-contained: no `node-sql-parser` or other runtime SQL engines. Comments, string literals, T-SQL batches, Oracle package bodies, and PostgreSQL dollar quotes are handled by a dedicated tokenizer.
+The parser is self-contained: no `node-sql-parser` or other runtime SQL engines. Tokenization and parsing are single-pass and linear, including comments, string literals, T-SQL `GO` batches, Oracle `/` terminators, package-body members, and PostgreSQL dollar quotes.
 
 ## Requirements
 
@@ -11,6 +11,8 @@ The parser is self-contained: no `node-sql-parser` or other runtime SQL engines.
 - Type definitions from `@codegraphy-dev/plugin-api` `8.0.0`
 
 `@codegraphy-dev/plugin-api` is a type-only package. The npm package version is `8.0.0`; the Core runtime still validates plugins against Plugin API `4.0.0` (`apiVersion: "^4.0.0"`).
+
+Core persists plugin `signature`, `range.startLine` / `range.endLine`, and scalar `metadata`. Fields such as `qualifiedName`, `containerId`, `docComment`, and mapping confidence are stored in that metadata because they are not first-class `IAnalysisSymbol` properties.
 
 ## Installation
 
@@ -64,7 +66,8 @@ Workspace options are merged from the descriptor `defaultOptions` and the worksp
       "options": {
         "defaultDialect": "oracle",
         "defaultSchema": "HR",
-        "extensions": [".sql", ".pks", ".pkb", ".pls", ".plb", ".prc", ".fnc", ".trg"]
+        "extensions": [".sql", ".pks", ".pkb", ".pls", ".plb", ".prc", ".fnc", ".trg"],
+        "confidenceThresholds": { "high": 80, "medium": 50 }
       }
     }
   ]
@@ -76,6 +79,8 @@ Workspace options are merged from the descriptor `defaultOptions` and the worksp
 | `defaultDialect` | `"oracle" \| "tsql" \| "postgres" \| "generic"` | Fallback when extension and heuristics are inconclusive |
 | `defaultSchema` | `string` | Schema applied to unqualified object names |
 | `extensions` | `string[]` | Override the default SQL file extensions |
+| `confidenceThresholds.high` | `number` | Minimum score for `high` (default `80`) |
+| `confidenceThresholds.medium` | `number` | Minimum score for `medium` (default `50`) |
 
 If `defaultSchema` is omitted, T-SQL names default to `dbo` and PostgreSQL names default to `public`.
 
@@ -98,17 +103,61 @@ If `defaultSchema` is omitted, T-SQL names default to `dbo` and PostgreSQL names
 | Function | `function` |
 | Package / package body | `package`, `package_body` |
 | Trigger | `trigger` |
-| Sequence / type | `sequence`, `type` |
+| Sequence / type / synonym | `sequence`, `type`, `synonym` |
 
 | Parser edge | CodeGraphy kind | SQL sources |
 | --- | --- | --- |
-| `reads` | `sql:reads` | `FROM`, `JOIN`, `USING`, `REFERENCES` |
+| `reads` | `sql:reads` | `FROM`, `JOIN`, `USING`, `REFERENCES`, synonym targets |
 | `writes` | `sql:writes` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` |
 | `calls` | `call` | `EXEC`, `EXECUTE`, `CALL`, `PERFORM`, package/procedure invocations |
 | `triggers_on` | `sql:triggers_on` | `CREATE TRIGGER ... ON <table>` |
 | `implements` | `implements` | `CREATE PACKAGE BODY` → package specification |
 
-Node and symbol IDs are prefixed with `sql:` (for example `sql:dbo.usp_sync_orders`). CTEs, `@variables`, `#temp` tables, `DUAL`, `INSERTED`/`DELETED`, and `NEW`/`OLD` are excluded from the graph.
+Node and symbol IDs are prefixed with `sql:` (for example `sql:dbo.usp_sync_orders`). Package members use `sql:hr_pkg.sync_emp` and `containerId`. Each symbol carries `range.startLine` / `range.endLine` so agents can open only that slice.
+
+The plugin also uses Core lifecycle hooks:
+
+- `onPreAnalyze` builds a workspace object catalog for cross-file `toFilePath` resolution
+- `onFilesChanged` reindexes changed SQL files and asks Core to refresh dependents
+- `analyzeFile` writes per-file confidence into symbol/node metadata
+
+## Mapping confidence
+
+Every `parseSqlFile` result includes `confidence`:
+
+| Field | Meaning |
+| --- | --- |
+| `score` | Integer percentage, `0`–`100` |
+| `ratio` | Same score as `0.0`–`1.0` |
+| `level` | `high`, `medium`, or `low` |
+| `recommendedStrategy` | `use-graph`, `verify-flagged-in-source`, or `read-source-directly` |
+| `metrics` | statements, dynamic SQL, unresolved refs, anomalies, dialect confidence |
+| `reasons` | Concrete uncertainty factors |
+
+Dynamic SQL (`EXECUTE IMMEDIATE`, `DBMS_SQL`, `sp_executesql`, `EXEC(@sql)`, PostgreSQL `EXECUTE` / `format`) always recommends `read-source-directly`.
+
+Post-index audit:
+
+```bash
+npx codegraphy-plugin-sql-audit ./path/to/sql
+npx codegraphy-plugin-sql-audit ./path/to/sql --schema dbo --dialect tsql
+```
+
+```ts
+import {
+  analyzeDirectoryConfidence,
+  parseSqlFile,
+  summarizeMappingConfidence,
+} from "codegraphy-plugin-sql";
+
+const file = parseSqlFile("sql/usp_sync.sql", source);
+console.log(file.confidence.score, file.confidence.recommendedStrategy);
+
+const report = await analyzeDirectoryConfidence("./sql");
+console.log(report.confidence.level);
+```
+
+AI agents should follow [`prompts/ai-codegraphy-guide.md`](prompts/ai-codegraphy-guide.md).
 
 ## Usage examples
 
@@ -121,8 +170,8 @@ const result = parseSqlFile("src/hr_pkg.pkb", source, {
   defaultSchema: "hr",
 });
 
-for (const edge of result.dependencies) {
-  console.log(`${edge.sourceId} -[${edge.kind}]-> ${edge.targetId}`);
+for (const symbol of result.symbols) {
+  console.log(`${symbol.qualifiedName} ${symbol.startLine}-${symbol.endLine}`);
 }
 ```
 
@@ -151,7 +200,7 @@ CREATE OR REPLACE PACKAGE BODY hr_pkg AS
 END hr_pkg;
 ```
 
-Expected edges include `hr_pkg.body -[implements]-> hr_pkg`, writes to `emp_audit`, and reads from `employees` / `departments`.
+Expected edges include `hr_pkg.body -[implements]-> hr_pkg`, writes to `emp_audit`, and reads from `employees` / `departments`. `sync_emp` is scoped to the package and exposes a line range.
 
 ## Development
 

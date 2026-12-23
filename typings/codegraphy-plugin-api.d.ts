@@ -206,6 +206,11 @@ declare module "@codegraphy-dev/plugin-api" {
     ): IPluginGraphScopeCapabilities;
     initialize?(workspaceRoot: string, context?: IPluginAnalysisContext): Promise<void>;
     onWorkspaceReady?(graph: IGraphData): void;
+    onPreAnalyze?(
+      files: Array<{ absolutePath: string; relativePath: string; content: string }>,
+      workspaceRoot: string,
+      context?: IPluginAnalysisContext,
+    ): Promise<void>;
     onFilesChanged?(
       files: Array<{ absolutePath: string; relativePath: string; content: string }>,
       workspaceRoot: string,

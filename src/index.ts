@@ -10,7 +10,14 @@ import type {
   IPluginFactoryOptions,
   IPluginNodeType,
 } from "@codegraphy-dev/plugin-api";
-import { detectDialect } from "./dialect.js";
+import { analyzeDirectoryConfidence, formatDirectoryConfidenceReport } from "./audit.js";
+import { SqlWorkspaceCatalog } from "./catalog.js";
+import {
+  estimateSqlMappingConfidence,
+  formatMappingConfidenceReport,
+  summarizeMappingConfidence,
+} from "./confidence.js";
+import { detectDialect, detectDialectDetailed } from "./dialect.js";
 import { parseSqlFile } from "./parser.js";
 import type {
   SqlDependency,
@@ -23,21 +30,36 @@ import type {
 } from "./types.js";
 
 export type {
+  SqlConfidenceLevel,
+  SqlConfidenceThresholds,
   SqlDependency,
   SqlDialect,
+  SqlDirectoryConfidenceReport,
+  SqlDynamicSqlKind,
+  SqlDynamicSqlSite,
   SqlEdgeKind,
+  SqlMappingConfidence,
+  SqlMappingConfidenceMetrics,
   SqlObjectKind,
   SqlParseResult,
   SqlPluginOptions,
+  SqlRecommendedStrategy,
   SqlSymbol,
+  SqlSyntaxAnomaly,
 } from "./types.js";
-export { detectDialect } from "./dialect.js";
+export { detectDialect, detectDialectDetailed } from "./dialect.js";
 export { parseSqlFile } from "./parser.js";
-export { tokenizeSql } from "./tokenizer.js";
-export type { Token, TokenType } from "./tokenizer.js";
+export { tokenizeSql, tokenizeSqlDetailed } from "./tokenizer.js";
+export type { Token, TokenType, TokenizeResult } from "./tokenizer.js";
+export {
+  estimateSqlMappingConfidence,
+  formatMappingConfidenceReport,
+  summarizeMappingConfidence,
+} from "./confidence.js";
+export { analyzeDirectoryConfidence, formatDirectoryConfidenceReport } from "./audit.js";
 
 export const SQL_PLUGIN_ID = "codegraphy.sql";
-export const SQL_PLUGIN_VERSION = "0.1.0";
+export const SQL_PLUGIN_VERSION = "0.2.0";
 export const SQL_PLUGIN_API_VERSION = "^4.0.0";
 
 export const DEFAULT_SQL_EXTENSIONS = [
@@ -57,12 +79,12 @@ const PLUGIN_NODE_TYPES: IPluginNodeType[] = [
     label: "SQL table",
     defaultVisible: true,
     parentId: "symbol",
-    matchSymbolKinds: ["table"],
+    matchSymbolKinds: ["table", "synonym"],
     matchSymbolPluginKind: "sql-table",
     matchSymbolSource: SQL_PLUGIN_ID,
     matchSymbolLanguage: "sql",
     description: {
-      description: "Tables declared or referenced by SQL scripts.",
+      description: "Tables and synonyms declared or referenced by SQL scripts.",
       examples: [{ label: "SQL", code: "CREATE TABLE dbo.customers (id int);" }],
     },
   },
@@ -179,6 +201,16 @@ function readSqlPluginOptions(value: unknown): SqlPluginOptions {
   if (Array.isArray(nested.extensions)) {
     options.extensions = nested.extensions.filter((item): item is string => typeof item === "string");
   }
+  if (isRecord(nested.confidenceThresholds)) {
+    const thresholds: NonNullable<SqlPluginOptions["confidenceThresholds"]> = {};
+    if (typeof nested.confidenceThresholds.high === "number") {
+      thresholds.high = nested.confidenceThresholds.high;
+    }
+    if (typeof nested.confidenceThresholds.medium === "number") {
+      thresholds.medium = nested.confidenceThresholds.medium;
+    }
+    options.confidenceThresholds = thresholds;
+  }
 
   return options;
 }
@@ -194,6 +226,7 @@ function graphId(sqlId: string): string {
 function pluginKindFor(kind: SqlObjectKind): string {
   switch (kind) {
     case "table":
+    case "synonym":
       return "sql-table";
     case "view":
     case "materialized_view":
@@ -226,66 +259,112 @@ function mapEdgeKind(kind: SqlEdgeKind): GraphEdgeKind {
   }
 }
 
-function sourceIdFor(kind: SqlEdgeKind): string {
-  return kind;
+function scalarMetadata(parsed: SqlParseResult): Record<string, string | number | boolean | null> {
+  return {
+    language: "sql",
+    dialect: parsed.dialect,
+    dialectConfidence: parsed.dialectConfidence,
+    confidenceScore: parsed.confidence.score,
+    confidenceRatio: parsed.confidence.ratio,
+    confidenceLevel: parsed.confidence.level,
+    recommendedStrategy: parsed.confidence.recommendedStrategy,
+    dynamicSqlCount: parsed.confidence.metrics.dynamicSqlCount,
+    unresolvedReferences: parsed.confidence.metrics.unresolvedReferences,
+    syntaxAnomalies: parsed.confidence.metrics.syntaxAnomalies,
+  };
 }
 
-function toAnalysis(filePath: string, parsed: SqlParseResult): IFileAnalysisResult {
+function toAnalysis(
+  filePath: string,
+  parsed: SqlParseResult,
+  catalog: SqlWorkspaceCatalog,
+): IFileAnalysisResult {
   const nodes = new Map<string, IAnalysisNode>();
   const symbols: IAnalysisSymbol[] = [];
   const relations: IAnalysisRelation[] = [];
+  const fileMeta = scalarMetadata(parsed);
 
-  const ensureNode = (sqlId: string, label: string, kind?: SqlObjectKind): void => {
+  const ensureNode = (sqlId: string, label: string, kind?: SqlObjectKind, parentId?: string): void => {
     const id = graphId(sqlId);
     if (nodes.has(id)) {
       return;
     }
-    nodes.set(id, {
+    const node: IAnalysisNode = {
       id,
       nodeType: "symbol",
       label,
       filePath,
       metadata: {
-        language: "sql",
-        dialect: parsed.dialect,
+        ...fileMeta,
         ...(kind ? { sqlKind: kind } : {}),
       },
-    });
+    };
+    if (parentId) {
+      node.parentId = graphId(parentId);
+    }
+    nodes.set(id, node);
   };
+
+  nodes.set(`sql:file:${filePath}`, {
+    id: `sql:file:${filePath}`,
+    nodeType: "file",
+    label: filePath,
+    filePath,
+    metadata: fileMeta,
+  });
 
   for (const symbol of parsed.symbols) {
     const id = graphId(symbol.id);
-    ensureNode(symbol.id, symbol.schema ? `${symbol.schema}.${symbol.name}` : symbol.name, symbol.kind);
-    symbols.push({
+    ensureNode(
+      symbol.id,
+      symbol.qualifiedName,
+      symbol.kind,
+      symbol.containerId,
+    );
+    const analysisSymbol: IAnalysisSymbol = {
       id,
       name: symbol.name,
       kind: symbol.kind,
       filePath,
       range: {
-        startLine: symbol.line,
-        endLine: symbol.line,
+        startLine: symbol.startLine,
+        endLine: symbol.endLine,
+        ...(symbol.startColumn ? { startColumn: symbol.startColumn } : {}),
+        ...(symbol.endColumn ? { endColumn: symbol.endColumn } : {}),
       },
       metadata: {
-        language: "sql",
-        dialect: symbol.dialect,
+        ...fileMeta,
         pluginKind: pluginKindFor(symbol.kind),
         source: SQL_PLUGIN_ID,
+        qualifiedName: symbol.qualifiedName,
         ...(symbol.schema ? { schema: symbol.schema } : {}),
+        ...(symbol.containerId ? { containerId: graphId(symbol.containerId) } : {}),
+        ...(symbol.docComment ? { docComment: symbol.docComment } : {}),
+        ...(symbol.visibility ? { visibility: symbol.visibility } : {}),
+        ...(symbol.database ? { database: symbol.database } : {}),
       },
-    });
+    };
+    if (symbol.signature) {
+      analysisSymbol.signature = symbol.signature;
+    }
+    symbols.push(analysisSymbol);
+
+    const parentId = symbol.containerId ? graphId(symbol.containerId) : filePath;
     relations.push({
       kind: "contains",
       pluginId: SQL_PLUGIN_ID,
       sourceId: "contains",
       fromFilePath: filePath,
       toFilePath: filePath,
-      fromNodeId: filePath,
+      fromNodeId: parentId,
       toNodeId: id,
       toSymbolId: id,
-      specifier: symbol.name,
+      specifier: symbol.qualifiedName,
       type: "static",
       metadata: {
-        line: symbol.line,
+        line: symbol.startLine,
+        startLine: symbol.startLine,
+        endLine: symbol.endLine,
         sqlKind: symbol.kind,
       },
     });
@@ -295,21 +374,28 @@ function toAnalysis(filePath: string, parsed: SqlParseResult): IFileAnalysisResu
     const sourceIsFile = dependency.sourceId.startsWith("file:");
     const fromId = sourceIsFile ? filePath : graphId(dependency.sourceId);
     const toId = graphId(dependency.targetId);
+    const resolved = catalog.resolve(dependency.targetId);
     ensureNode(dependency.targetId, dependency.targetId);
 
     const relation: IAnalysisRelation = {
       kind: mapEdgeKind(dependency.kind),
       pluginId: SQL_PLUGIN_ID,
-      sourceId: sourceIdFor(dependency.kind),
+      sourceId: dependency.kind,
       fromFilePath: filePath,
-      toFilePath: null,
-      specifier: dependency.targetId,
-      type: "static",
+      toFilePath: resolved?.filePath ?? null,
+      specifier: dependency.dblink ? `${dependency.targetId}@${dependency.dblink}` : dependency.targetId,
+      type: dependency.unresolved ? "dynamic" : "static",
       variant: dependency.kind,
+      resolvedPath: resolved?.filePath ?? null,
       metadata: {
         line: dependency.line,
         dialect: parsed.dialect,
         sqlEdge: dependency.kind,
+        confidenceScore: parsed.confidence.score,
+        confidenceLevel: parsed.confidence.level,
+        ...(dependency.dblink ? { dblink: dependency.dblink } : {}),
+        ...(dependency.database ? { database: dependency.database } : {}),
+        unresolved: Boolean(dependency.unresolved),
       },
     };
 
@@ -341,6 +427,14 @@ function mergeOptions(base: SqlPluginOptions, extra: unknown): SqlPluginOptions 
   };
 }
 
+function extensionOf(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const slash = normalized.lastIndexOf("/");
+  const base = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+  const dot = base.lastIndexOf(".");
+  return dot >= 0 ? base.slice(dot).toLowerCase() : "";
+}
+
 /**
  * Create the CodeGraphy Core plugin runtime.
  *
@@ -358,6 +452,15 @@ export function createSqlPlugin(
     ? initialOptions.extensions
     : [...DEFAULT_SQL_EXTENSIONS];
 
+  const catalog = new SqlWorkspaceCatalog();
+  const supported = new Set(supportedExtensions.map((item) => item.toLowerCase()));
+
+  const ingest = (filePath: string, content: string, runtimeOptions: SqlPluginOptions): SqlParseResult => {
+    const parsed = parseSqlFile(filePath, content, runtimeOptions);
+    catalog.replaceFile(parsed);
+    return parsed;
+  };
+
   return {
     id: SQL_PLUGIN_ID,
     name: "SQL (Oracle PL/SQL, T-SQL, PL/pgSQL)",
@@ -372,6 +475,7 @@ export function createSqlPlugin(
         defaultDialect: "reanalyze-plugin-files",
         defaultSchema: "reanalyze-plugin-files",
         extensions: "reanalyze-plugin-files",
+        confidenceThresholds: "projection-only",
       },
     },
     sources: [
@@ -407,6 +511,31 @@ export function createSqlPlugin(
       nodeTypes: PLUGIN_NODE_TYPES.map((item) => item.id),
       edgeTypes: ["call", "implements", "contains", "sql:reads", "sql:writes", "sql:triggers_on"],
     }),
+    async initialize(): Promise<void> {
+      catalog.clear();
+    },
+    async onPreAnalyze(files, _workspaceRoot, context): Promise<void> {
+      catalog.clear();
+      const runtimeOptions = mergeOptions(initialOptions, context?.options);
+      for (const file of files) {
+        if (!supported.has(extensionOf(file.relativePath) || extensionOf(file.absolutePath))) {
+          continue;
+        }
+        ingest(file.absolutePath, file.content, runtimeOptions);
+      }
+    },
+    async onFilesChanged(files, _workspaceRoot, context): Promise<readonly string[]> {
+      const runtimeOptions = mergeOptions(initialOptions, context?.options);
+      const changedIds: string[] = [];
+      for (const file of files) {
+        if (!supported.has(extensionOf(file.relativePath) || extensionOf(file.absolutePath))) {
+          continue;
+        }
+        const parsed = ingest(file.absolutePath, file.content, runtimeOptions);
+        changedIds.push(...parsed.symbols.map((symbol) => symbol.id));
+      }
+      return catalog.filesReferencing(changedIds);
+    },
     async analyzeFile(
       filePath: string,
       content: string,
@@ -414,8 +543,11 @@ export function createSqlPlugin(
       context?: IPluginAnalysisContext,
     ): Promise<IFileAnalysisResult> {
       const runtimeOptions = mergeOptions(initialOptions, context?.options);
-      const parsed = parseSqlFile(filePath, content, runtimeOptions);
-      return toAnalysis(filePath, parsed);
+      const parsed = ingest(filePath, content, runtimeOptions);
+      return toAnalysis(filePath, parsed, catalog);
+    },
+    onUnload(): void {
+      catalog.clear();
     },
   };
 }

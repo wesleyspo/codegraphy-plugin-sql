@@ -1,6 +1,6 @@
 {
   "name": "codegraphy-plugin-sql",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Multi-dialect SQL static analysis plugin for CodeGraphy (Oracle PL/SQL, SQL Server T-SQL, PostgreSQL / Amazon Aurora PL/pgSQL)",
   "license": "MIT",
   "author": "Wesley Silva de Oliveira",
@@ -15,9 +15,13 @@
   },
   "files": [
     "dist",
+    "prompts",
     "README.md",
     "LICENSE"
   ],
+  "bin": {
+    "codegraphy-plugin-sql-audit": "./dist/cli.js"
+  },
   "engines": {
     "node": "^22.14.0 || >=23.6.0"
   },
@@ -76,7 +80,8 @@
             "settings": {
               "defaultDialect": "reanalyze-plugin-files",
               "defaultSchema": "reanalyze-plugin-files",
-              "extensions": "reanalyze-plugin-files"
+              "extensions": "reanalyze-plugin-files",
+              "confidenceThresholds": "projection-only"
             }
           },
           "supportedExtensions": [

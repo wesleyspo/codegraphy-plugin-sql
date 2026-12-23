@@ -47,6 +47,17 @@ const POSTGRES_PATTERNS: ReadonlyArray<{ pattern: RegExp; weight: number }> = [
   { pattern: /\bLANGUAGE\s+sql\b/i, weight: 2 },
 ];
 
+export interface SqlDialectDetection {
+  dialect: SqlDialect;
+  /** 0–100 confidence that the chosen dialect is correct. */
+  confidence: number;
+  scores: {
+    oracle: number;
+    tsql: number;
+    postgres: number;
+  };
+}
+
 function extensionOf(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
   const slash = normalized.lastIndexOf("/");
@@ -69,48 +80,81 @@ function isSqlDialect(value: string | undefined): value is SqlDialect {
   return value === "oracle" || value === "tsql" || value === "postgres" || value === "generic";
 }
 
+function dialectConfidence(best: number, second: number, exclusiveExtension: boolean): number {
+  if (exclusiveExtension) {
+    return 100;
+  }
+  if (best === 0) {
+    return 35;
+  }
+  const margin = best - second;
+  const raw = 55 + Math.min(best, 20) + Math.min(margin * 4, 25);
+  return Math.max(0, Math.min(100, raw));
+}
+
 /**
  * Detect the SQL dialect from a file extension and content heuristics.
  * Oracle-only extensions win immediately. `.sql` files are scored; ties and
  * empty scores fall back to `fallback`.
  */
+export function detectDialectDetailed(
+  filePath: string,
+  content: string,
+  fallback: SqlDialect = "generic",
+): SqlDialectDetection {
+  const resolvedFallback = isSqlDialect(fallback) ? fallback : "generic";
+  const extension = extensionOf(filePath);
+  const scores = {
+    oracle: score(content, ORACLE_PATTERNS),
+    tsql: score(content, TSQL_PATTERNS),
+    postgres: score(content, POSTGRES_PATTERNS),
+  };
+
+  if (ORACLE_EXTENSIONS.has(extension)) {
+    return { dialect: "oracle", confidence: 100, scores };
+  }
+
+  if (extension !== ".sql" && extension !== "") {
+    return {
+      dialect: resolvedFallback,
+      confidence: resolvedFallback === "generic" ? 35 : 60,
+      scores,
+    };
+  }
+
+  const ranked = [scores.oracle, scores.tsql, scores.postgres].sort((a, b) => b - a);
+  const best = ranked[0] ?? 0;
+  const second = ranked[1] ?? 0;
+
+  if (best === 0) {
+    return {
+      dialect: resolvedFallback,
+      confidence: resolvedFallback === "generic" ? 35 : 55,
+      scores,
+    };
+  }
+
+  const winners: SqlDialect[] = [];
+  if (scores.oracle === best) winners.push("oracle");
+  if (scores.tsql === best) winners.push("tsql");
+  if (scores.postgres === best) winners.push("postgres");
+
+  let dialect: SqlDialect = winners[0] ?? resolvedFallback;
+  if (winners.length > 1 && winners.includes(resolvedFallback)) {
+    dialect = resolvedFallback;
+  }
+
+  return {
+    dialect,
+    confidence: dialectConfidence(best, second, false),
+    scores,
+  };
+}
+
 export function detectDialect(
   filePath: string,
   content: string,
   fallback: SqlDialect = "generic",
 ): SqlDialect {
-  const resolvedFallback = isSqlDialect(fallback) ? fallback : "generic";
-  const extension = extensionOf(filePath);
-
-  if (ORACLE_EXTENSIONS.has(extension)) {
-    return "oracle";
-  }
-
-  if (extension !== ".sql" && extension !== "") {
-    return resolvedFallback;
-  }
-
-  const oracleScore = score(content, ORACLE_PATTERNS);
-  const tsqlScore = score(content, TSQL_PATTERNS);
-  const postgresScore = score(content, POSTGRES_PATTERNS);
-  const best = Math.max(oracleScore, tsqlScore, postgresScore);
-
-  if (best === 0) {
-    return resolvedFallback;
-  }
-
-  const winners: SqlDialect[] = [];
-  if (oracleScore === best) winners.push("oracle");
-  if (tsqlScore === best) winners.push("tsql");
-  if (postgresScore === best) winners.push("postgres");
-
-  if (winners.length === 1) {
-    return winners[0] ?? resolvedFallback;
-  }
-
-  if (winners.includes(resolvedFallback)) {
-    return resolvedFallback;
-  }
-
-  return winners[0] ?? resolvedFallback;
+  return detectDialectDetailed(filePath, content, fallback).dialect;
 }

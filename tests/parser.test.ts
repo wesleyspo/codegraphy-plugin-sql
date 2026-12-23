@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { detectDialect } from "../src/dialect.js";
-import { createSqlPlugin } from "../src/index.js";
+import { createSqlPlugin, summarizeMappingConfidence } from "../src/index.js";
 import { parseSqlFile } from "../src/parser.js";
 import { tokenizeSql } from "../src/tokenizer.js";
 
@@ -281,5 +281,186 @@ END
     expect(analysis?.relations?.some((relation) => relation.kind === "sql:reads")).toBe(true);
     expect(analysis?.relations?.some((relation) => relation.kind === "call")).toBe(true);
     expect(analysis?.nodes?.some((node) => node.id === "sql:dbo.orders")).toBe(true);
+
+    const routine = analysis?.symbols?.find((symbol) => symbol.id === "sql:dbo.usp_sync_orders");
+    expect(routine?.range?.startLine).toBeGreaterThan(0);
+    expect(routine?.range?.endLine).toBeGreaterThanOrEqual(routine?.range?.startLine ?? 0);
+    expect(routine?.signature).toContain("usp_sync_orders");
+    expect(routine?.metadata?.confidenceScore).toEqual(expect.any(Number));
+    expect(analysis?.nodes?.some((node) => node.metadata?.recommendedStrategy)).toBe(true);
   });
 });
+
+describe("line ranges and package members", () => {
+  it("records startLine/endLine for package-scoped routines", () => {
+    const source = [
+      "CREATE OR REPLACE PACKAGE BODY hr_pkg AS",
+      "  PROCEDURE sync_emp IS",
+      "  BEGIN",
+      "    UPDATE employees SET synced = 1;",
+      "  END sync_emp;",
+      "",
+      "  FUNCTION emp_count RETURN NUMBER IS",
+      "  BEGIN",
+      "    RETURN 1;",
+      "  END emp_count;",
+      "END hr_pkg;",
+    ].join("\n");
+
+    const result = parseSqlFile("src/hr_pkg.pkb", source);
+    const proc = result.symbols.find((symbol) => symbol.name === "sync_emp");
+    const fn = result.symbols.find((symbol) => symbol.name === "emp_count");
+    const body = result.symbols.find((symbol) => symbol.kind === "package_body");
+
+    expect(proc?.containerId).toBe("hr_pkg.body");
+    expect(proc?.startLine).toBe(2);
+    expect(proc?.endLine).toBeGreaterThanOrEqual(5);
+    expect(fn?.startLine).toBe(7);
+    expect(fn?.endLine).toBeGreaterThanOrEqual(10);
+    expect(body?.startLine).toBe(1);
+    expect(body?.endLine).toBeGreaterThanOrEqual(11);
+    expect(result.dependencies.some((edge) => edge.sourceId === "hr_pkg.sync_emp" && edge.targetId === "employees")).toBe(
+      true,
+    );
+  });
+});
+
+describe("enterprise SQL patterns", () => {
+  it("tracks CTE chains, MERGE USING, dblinks, and synonyms", () => {
+    const source = `
+CREATE SYNONYM dbo.orders_syn FOR dbo.orders;
+GO
+CREATE OR ALTER PROCEDURE dbo.usp_merge_orders
+AS
+BEGIN
+  WITH src AS (
+    SELECT id FROM dbo.orders
+  ),
+  ranked AS (
+    SELECT id FROM src
+  )
+  MERGE INTO dbo.order_stage AS tgt
+  USING ranked AS src
+    ON tgt.id = src.id
+  WHEN MATCHED THEN UPDATE SET id = src.id;
+
+  SELECT * FROM remote_orders@hr_link;
+END
+GO
+`;
+    const result = parseSqlFile("sql/merge.sql", source, { defaultDialect: "tsql", defaultSchema: "dbo" });
+    const keys = dependencyKeys(result);
+    expect(result.symbols.some((symbol) => symbol.kind === "synonym" && symbol.id === "dbo.orders_syn")).toBe(true);
+    expect(keys.some((key) => key.includes("ranked") || key.includes("|src"))).toBe(false);
+    expect(keys.some((key) => key.endsWith("|writes|dbo.order_stage"))).toBe(true);
+    expect(keys.some((key) => key.endsWith("|reads|dbo.orders"))).toBe(true);
+    expect(result.dependencies.some((edge) => edge.dblink === "hr_link")).toBe(true);
+    expect(result.unresolvedReferences.some((item) => item.includes("hr_link"))).toBe(true);
+  });
+
+  it("detects dynamic SQL across Oracle, T-SQL, and PostgreSQL", () => {
+    const oracle = parseSqlFile(
+      "dyn.prc",
+      "CREATE PROCEDURE p IS BEGIN EXECUTE IMMEDIATE 'DELETE FROM employees'; DBMS_SQL.PARSE(1, 'x', 1); END;",
+    );
+    expect(oracle.dynamicSql.some((site) => site.kind === "execute_immediate")).toBe(true);
+    expect(oracle.dynamicSql.some((site) => site.kind === "dbms_sql")).toBe(true);
+
+    const tsql = parseSqlFile(
+      "dyn.sql",
+      "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN EXEC sp_executesql @stmt; EXEC(@sql); END\nGO\n",
+      { defaultDialect: "tsql" },
+    );
+    expect(tsql.dynamicSql.some((site) => site.kind === "sp_executesql")).toBe(true);
+    expect(tsql.dynamicSql.some((site) => site.kind === "exec_string" || site.kind === "exec_variable")).toBe(true);
+
+    const postgres = parseSqlFile(
+      "dyn_pg.sql",
+      "CREATE FUNCTION public.p() RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE format('SELECT 1'); END; $$;",
+    );
+    expect(postgres.dynamicSql.length).toBeGreaterThan(0);
+  });
+});
+
+describe("mapping confidence", () => {
+  it("scores high for static mapped SQL and low when dynamic SQL dominates", () => {
+    const high = parseSqlFile(
+      "sql/static.sql",
+      `
+CREATE OR ALTER PROCEDURE dbo.usp_ok
+AS
+BEGIN
+  SELECT * FROM dbo.orders;
+  EXEC dbo.usp_finalize;
+END
+`,
+      { defaultDialect: "tsql", defaultSchema: "dbo" },
+    );
+    expect(high.confidence.score).toBeGreaterThanOrEqual(80);
+    expect(high.confidence.level).toBe("high");
+    expect(high.confidence.recommendedStrategy).toBe("use-graph");
+    expect(high.confidence.ratio).toBeGreaterThanOrEqual(0.8);
+
+    const low = parseSqlFile(
+      "sql/dynamic.sql",
+      `
+CREATE PROCEDURE p AS
+BEGIN
+  EXEC(@sql);
+  EXEC sp_executesql @stmt;
+  EXECUTE IMMEDIATE 'DELETE FROM t';
+END
+`,
+      { defaultDialect: "generic" },
+    );
+    expect(low.confidence.metrics.dynamicSqlCount).toBeGreaterThan(0);
+    expect(low.confidence.recommendedStrategy).toBe("read-source-directly");
+    expect(["medium", "low"]).toContain(low.confidence.level);
+
+    const summary = summarizeMappingConfidence([high, low]);
+    expect(summary.metrics.dynamicSqlCount).toBeGreaterThan(0);
+    expect(summary.reasons.length).toBeGreaterThan(0);
+  });
+
+  it("honors configurable confidence thresholds", () => {
+    const result = parseSqlFile(
+      "sql/static.sql",
+      "CREATE VIEW dbo.v AS SELECT id FROM dbo.orders;",
+      {
+        defaultDialect: "tsql",
+        defaultSchema: "dbo",
+        confidenceThresholds: { high: 99, medium: 90 },
+      },
+    );
+    expect(result.confidence.level).not.toBe("high");
+  });
+});
+
+describe("huge-file performance", () => {
+  it("parses a multi-thousand-line script in a single pass", () => {
+    const chunks = ["-- enterprise batch"];
+    for (let i = 0; i < 250; i += 1) {
+      chunks.push(`
+CREATE OR ALTER PROCEDURE dbo.usp_${i}
+AS
+BEGIN
+  SELECT * FROM dbo.orders_${i % 7};
+  UPDATE dbo.stage_${i % 5} SET n = ${i};
+  EXEC dbo.usp_finalize;
+END
+GO
+`);
+    }
+    const source = chunks.join("\n");
+    expect(source.split("\n").length).toBeGreaterThan(2000);
+
+    const started = Date.now();
+    const result = parseSqlFile("sql/huge.sql", source, { defaultDialect: "tsql", defaultSchema: "dbo" });
+    const elapsed = Date.now() - started;
+
+    expect(result.symbols.length).toBe(250);
+    expect(result.dependencies.length).toBeGreaterThan(250);
+    expect(elapsed).toBeLessThan(2000);
+  });
+});
+
