@@ -92,7 +92,9 @@
             ".plb",
             ".prc",
             ".fnc",
-            ".trg"
+            ".trg",
+            ".tps",
+            ".tpb"
           ],
           "sources": [
             {
@@ -119,6 +121,11 @@
               "id": "implements",
               "name": "Implements",
               "description": "Oracle PACKAGE BODY implementing a PACKAGE specification"
+            },
+            {
+              "id": "includes",
+              "name": "Includes",
+              "description": "SQL*Plus @file and @@file script includes"
             }
           ]
         }

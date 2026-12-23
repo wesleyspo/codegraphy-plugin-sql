@@ -71,6 +71,8 @@ export const DEFAULT_SQL_EXTENSIONS = [
   ".prc",
   ".fnc",
   ".trg",
+  ".tps",
+  ".tpb",
 ] as const;
 
 const PLUGIN_NODE_TYPES: IPluginNodeType[] = [
@@ -239,6 +241,11 @@ function pluginKindFor(kind: SqlObjectKind): string {
       return "sql-package";
     case "trigger":
       return "sql-trigger";
+    case "type":
+    case "type_body":
+      return "sql-type";
+    case "script":
+      return "sql-script";
     default:
       return "sql-object";
   }
@@ -256,6 +263,8 @@ function mapEdgeKind(kind: SqlEdgeKind): GraphEdgeKind {
       return "sql:triggers_on";
     case "implements":
       return "implements";
+    case "includes":
+      return "include";
   }
 }
 
@@ -504,12 +513,17 @@ export function createSqlPlugin(
         name: "Implements",
         description: "Oracle PACKAGE BODY implementing a PACKAGE specification",
       },
+      {
+        id: "includes",
+        name: "Includes",
+        description: "SQL*Plus @file and @@file script includes",
+      },
     ],
     contributeNodeTypes: () => PLUGIN_NODE_TYPES,
     contributeEdgeTypes: () => PLUGIN_EDGE_TYPES,
     contributeGraphScopeCapabilities: () => ({
       nodeTypes: PLUGIN_NODE_TYPES.map((item) => item.id),
-      edgeTypes: ["call", "implements", "contains", "sql:reads", "sql:writes", "sql:triggers_on"],
+      edgeTypes: ["call", "implements", "contains", "include", "sql:reads", "sql:writes", "sql:triggers_on"],
     }),
     async initialize(): Promise<void> {
       catalog.clear();

@@ -7,6 +7,9 @@ export type TokenType =
   | "comma"
   | "semicolon"
   | "at"
+  | "string"
+  | "slash"
+  | "include"
   | "other";
 
 export interface Token {
@@ -39,6 +42,10 @@ function isDollarTagPart(ch: string): boolean {
   return /[A-Za-z0-9_]/.test(ch);
 }
 
+function isIncludePathPart(ch: string): boolean {
+  return /[A-Za-z0-9_./\\:@+-]/.test(ch);
+}
+
 function peek(source: string, index: number): string {
   return source[index] ?? "";
 }
@@ -53,10 +60,36 @@ function trimDocComment(text: string): string | undefined {
   return cleaned.length > 400 ? `${cleaned.slice(0, 397)}...` : cleaned;
 }
 
+function looksLikeIncludePath(path: string): boolean {
+  if (!path) {
+    return false;
+  }
+  if (path.includes("/") || path.includes("\\") || path.includes(".")) {
+    return true;
+  }
+  return false;
+}
+
+function qQuoteCloser(opener: string): string {
+  switch (opener) {
+    case "[":
+      return "]";
+    case "{":
+      return "}";
+    case "(":
+      return ")";
+    case "<":
+      return ">";
+    default:
+      return opener;
+  }
+}
+
 /**
- * Tokenize SQL while discarding comments and ordinary string literals.
- * Dollar-quoted bodies (`$$ ... $$`, `$tag$ ... $tag$`) stay visible so
- * PL/pgSQL can be analyzed. Line numbers remain 1-indexed and exact.
+ * Tokenize SQL while discarding comments. String literals are retained as
+ * `string` tokens so dynamic SQL can be inspected. Dollar-quoted bodies
+ * (`$$ ... $$`, `$tag$ ... $tag$`) stay visible so PL/pgSQL can be analyzed.
+ * Line numbers remain 1-indexed and exact.
  */
 export function tokenizeSqlDetailed(source: string): TokenizeResult {
   const tokens: Token[] = [];
@@ -66,8 +99,14 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
   let line = 1;
   let column = 1;
   let pendingDoc: string | undefined;
+  let tokensOnLine = 0;
+  let tokenLineCursor = 1;
 
   const push = (type: TokenType, value: string, tokenLine: number, tokenColumn: number): void => {
+    if (tokenLine !== tokenLineCursor) {
+      tokensOnLine = 0;
+      tokenLineCursor = tokenLine;
+    }
     const token: Token = {
       type,
       value,
@@ -80,6 +119,7 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
       pendingDoc = undefined;
     }
     tokens.push(token);
+    tokensOnLine += 1;
   };
 
   const advance = (): string => {
@@ -94,6 +134,40 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
     return ch;
   };
 
+  const restOfLineIsWhitespace = (): boolean => {
+    let cursor = index;
+    while (cursor < length) {
+      const ch = source[cursor] ?? "";
+      if (ch === "\n") {
+        return true;
+      }
+      if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\f" && ch !== "\v") {
+        return false;
+      }
+      cursor += 1;
+    }
+    return true;
+  };
+
+  const readQuoted = (quote: string): { value: string; closed: boolean } => {
+    let value = "";
+    let closed = false;
+    while (index < length) {
+      const current = advance();
+      if (current === quote) {
+        if (peek(source, index) === quote) {
+          value += quote;
+          advance();
+          continue;
+        }
+        closed = true;
+        break;
+      }
+      value += current;
+    }
+    return { value, closed };
+  };
+
   while (index < length) {
     const ch = peek(source, index);
 
@@ -103,7 +177,6 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
     }
 
     if (ch === "-" && peek(source, index + 1) === "-") {
-      const startLine = line;
       advance();
       advance();
       let text = "";
@@ -114,10 +187,6 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
       if (doc) {
         pendingDoc = pendingDoc ? `${pendingDoc} ${doc}` : doc;
       }
-      if (index >= length && peek(source, index - 1) !== "\n") {
-        // Line comment at EOF is valid.
-      }
-      void startLine;
       continue;
     }
 
@@ -154,22 +223,13 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
 
     if (ch === "'") {
       const startLine = line;
+      const tokenColumn = column;
       advance();
-      let closed = false;
-      while (index < length) {
-        const current = advance();
-        if (current === "'") {
-          if (peek(source, index) === "'") {
-            advance();
-            continue;
-          }
-          closed = true;
-          break;
-        }
-      }
-      if (!closed) {
+      const quoted = readQuoted("'");
+      if (!quoted.closed) {
         anomalies.push({ line: startLine, message: "Unclosed string literal" });
       }
+      push("string", quoted.value, startLine, tokenColumn);
       continue;
     }
 
@@ -275,25 +335,11 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
       const tokenColumn = column;
       const startLine = line;
       advance();
-      let value = "";
-      let closed = false;
-      while (index < length) {
-        const current = advance();
-        if (current === '"') {
-          if (peek(source, index) === '"') {
-            value += '"';
-            advance();
-            continue;
-          }
-          closed = true;
-          break;
-        }
-        value += current;
-      }
-      if (!closed) {
+      const quoted = readQuoted('"');
+      if (!quoted.closed) {
         anomalies.push({ line: startLine, message: "Unclosed quoted identifier" });
       }
-      push("identifier", value, tokenLine, tokenColumn);
+      push("identifier", quoted.value, tokenLine, tokenColumn);
       continue;
     }
 
@@ -325,10 +371,38 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
     if (ch === "@") {
       const tokenLine = line;
       const tokenColumn = column;
+      const firstOnLine = tokensOnLine === 0 || tokenLineCursor !== tokenLine;
       let value = advance();
       if (peek(source, index) === "@") {
         value += advance();
       }
+
+      if (firstOnLine) {
+        let path = "";
+        if (peek(source, index) === '"' || peek(source, index) === "'") {
+          const quote = advance();
+          const quoted = readQuoted(quote);
+          path = quoted.value;
+        } else {
+          while (index < length && isIncludePathPart(peek(source, index))) {
+            path += advance();
+          }
+        }
+        if (looksLikeIncludePath(path)) {
+          push("include", path, tokenLine, tokenColumn);
+          continue;
+        }
+        if (path) {
+          // Rewind path consumption by re-lexing from the original @.
+          // Fall through using the already-consumed @ / @@ prefix plus path as a word
+          // only when the path is a simple identifier (T-SQL variable).
+          if (/^[A-Za-z_#][A-Za-z0-9_#$]*$/.test(path)) {
+            push("word", `${value}${path}`, tokenLine, tokenColumn);
+            continue;
+          }
+        }
+      }
+
       if (isWordStart(peek(source, index)) || peek(source, index) === "_") {
         while (index < length && isWordPart(peek(source, index))) {
           value += advance();
@@ -349,6 +423,34 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
       while (index < length && isWordPart(peek(source, index))) {
         value += advance();
       }
+      const upper = value.toUpperCase();
+      if ((upper === "Q" || upper === "NQ") && peek(source, index) === "'") {
+        advance();
+        const opener = peek(source, index);
+        if (!opener) {
+          anomalies.push({ line: tokenLine, message: "Unclosed string literal" });
+          push("string", "", tokenLine, tokenColumn);
+          continue;
+        }
+        advance();
+        const closer = qQuoteCloser(opener);
+        let body = "";
+        let closed = false;
+        while (index < length) {
+          const current = advance();
+          if (current === closer && peek(source, index) === "'") {
+            advance();
+            closed = true;
+            break;
+          }
+          body += current;
+        }
+        if (!closed) {
+          anomalies.push({ line: tokenLine, message: "Unclosed string literal" });
+        }
+        push("string", body, tokenLine, tokenColumn);
+        continue;
+      }
       push("word", value, tokenLine, tokenColumn);
       continue;
     }
@@ -364,6 +466,19 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
         value += advance();
       }
       push("other", value, tokenLine, tokenColumn);
+      continue;
+    }
+
+    if (ch === "/") {
+      const tokenLine = line;
+      const tokenColumn = column;
+      const firstOnLine = tokensOnLine === 0 || tokenLineCursor !== tokenLine;
+      advance();
+      if (firstOnLine && restOfLineIsWhitespace()) {
+        push("slash", "/", tokenLine, tokenColumn);
+      } else {
+        push("other", "/", tokenLine, tokenColumn);
+      }
       continue;
     }
 

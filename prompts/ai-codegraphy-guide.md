@@ -45,14 +45,15 @@ Keep reads limited to those flagged ranges plus a small surrounding window.
 
 ### `low` or any dynamic SQL → `read-source-directly`
 
-If `confidenceLevel` is `low`, or `dynamicSqlCount > 0`, or the source contains `EXECUTE IMMEDIATE`, `DBMS_SQL`, `sp_executesql`, `EXEC(@sql)`, or PostgreSQL `EXECUTE` / `format(...)`, read the original source. Static edges cannot see statements assembled at runtime.
+If `confidenceLevel` is `low`, or `dynamicSqlCount > 0`, or the source contains `EXECUTE IMMEDIATE`, `OPEN cursor FOR <variable>`, `DBMS_SQL`, `sp_executesql`, `EXEC(@sql)`, or PostgreSQL `EXECUTE` / `OPEN ... FOR EXECUTE` / `format(...)`, read the original source. Static edges cannot see statements assembled at runtime.
 
 ## What the graph already knows
 
-- Objects: tables, views, materialized views, procedures, functions, packages, package bodies, triggers, sequences, types, synonyms
-- Edges: `sql:reads`, `sql:writes`, `call`, `sql:triggers_on`, `implements`, `contains`
+- Objects: tables, views, materialized views, procedures, functions, packages, package bodies, triggers, sequences, types, type bodies, synonyms, SQL*Plus scripts
+- Edges: `sql:reads`, `sql:writes`, `call`, `sql:triggers_on`, `implements`, `include`, `contains`
 - IDs are prefixed with `sql:` (`sql:dbo.usp_sync_orders`)
 - Package members are scoped as `sql:hr_pkg.sync_emp` with `containerId`
+- Overloaded routines use signature IDs such as `sql:catalog_pkg.location_desc(number)`
 
 Ignore CTEs, `@variables`, `#temp` tables, `DUAL`, `INSERTED`/`DELETED`, and `NEW`/`OLD` as external objects.
 
@@ -64,7 +65,7 @@ When a CodeGraphy SQL workspace is available:
 2. Read confidenceScore, confidenceLevel, recommendedStrategy, and dynamicSqlCount from symbol/file metadata.
 3. If strategy is use-graph, open only startLine..endLine for the needed symbols.
 4. If strategy is verify-flagged-in-source, inspect only flagged lines and nearby context.
-5. If strategy is read-source-directly, or dynamic SQL is present (EXECUTE IMMEDIATE, DBMS_SQL, sp_executesql, EXEC(@sql), PostgreSQL EXECUTE/format), read the original source instead of trusting the graph alone.
+5. If strategy is read-source-directly, or dynamic SQL is present (EXECUTE IMMEDIATE, OPEN cursor FOR variable, DBMS_SQL, sp_executesql, EXEC(@sql), PostgreSQL EXECUTE/OPEN FOR EXECUTE/format), read the original source instead of trusting the graph alone.
 ```
 
 ---

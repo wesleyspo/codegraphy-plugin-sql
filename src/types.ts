@@ -11,14 +11,17 @@ export type SqlObjectKind =
   | "trigger"
   | "sequence"
   | "type"
-  | "synonym";
+  | "type_body"
+  | "synonym"
+  | "script";
 
 export type SqlEdgeKind =
   | "reads"
   | "writes"
   | "calls"
   | "triggers_on"
-  | "implements";
+  | "implements"
+  | "includes";
 
 export type SqlConfidenceLevel = "high" | "medium" | "low";
 
@@ -34,7 +37,9 @@ export type SqlDynamicSqlKind =
   | "exec_variable"
   | "exec_string"
   | "execute_using"
-  | "format";
+  | "format"
+  | "open_for"
+  | "open_for_execute";
 
 export interface SqlConfidenceThresholds {
   high?: number;
@@ -59,6 +64,7 @@ export interface SqlSymbol {
   containerId?: string;
   visibility?: string;
   database?: string;
+  overload?: number;
 }
 
 export interface SqlDependency {

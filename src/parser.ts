@@ -154,7 +154,64 @@ const STATEMENT_STARTERS = new Set([
   "RAISERROR",
   "THROW",
   "RAISE",
+  "EXIT",
+  "CONTINUE",
+  "GOTO",
+  "NULL",
+  "PIPE",
 ]);
+
+const CONTROL_STATEMENTS = new Set([
+  "EXIT",
+  "CONTINUE",
+  "RETURN",
+  "RAISE",
+  "NULL",
+  "COMMIT",
+  "ROLLBACK",
+  "GOTO",
+  "SAVEPOINT",
+  "PIPE",
+  "CLOSE",
+  "FETCH",
+]);
+
+const COLLECTION_METHODS = new Set([
+  "EXTEND",
+  "TRIM",
+  "DELETE",
+  "COUNT",
+  "FIRST",
+  "LAST",
+  "NEXT",
+  "PRIOR",
+  "EXISTS",
+  "LIMIT",
+  "UNION_IN_SITU",
+]);
+
+const USING_NON_RELATION = new Set([
+  "ENFORCED",
+  "INDEX",
+  "CHECK",
+  "CONSTRAINTS",
+  "NO",
+  "NCHAR_CS",
+]);
+
+const TYPE_MEMBER_PREFIXES = new Set([
+  "MEMBER",
+  "STATIC",
+  "CONSTRUCTOR",
+  "MAP",
+  "ORDER",
+  "OVERRIDING",
+  "FINAL",
+  "INSTANTIABLE",
+  "NOT",
+]);
+
+const PARAM_MODES = new Set(["IN", "OUT", "INOUT", "NOCOPY"]);
 
 const EXCLUDED_NAMES = new Set([
   "DUAL",
@@ -534,6 +591,11 @@ const EXCLUDED_NAMES = new Set([
   "NUMERIC_ROUNDABORT",
   "OFF",
   "ON",
+  "EXIT",
+  "CONTINUE",
+  "GOTO",
+  "RAISE",
+  "ENFORCED",
 ]);
 
 const BUILTIN_ROUTINES = new Set([
@@ -810,7 +872,7 @@ function isTemporaryName(name: string): boolean {
 
 function isExcludedName(name: string, ctes: Set<string>): boolean {
   const upper = name.toUpperCase();
-  if (EXCLUDED_NAMES.has(upper) || BUILTIN_ROUTINES.has(upper)) {
+  if (EXCLUDED_NAMES.has(upper) || BUILTIN_ROUTINES.has(upper) || CONTROL_STATEMENTS.has(upper)) {
     return true;
   }
   if (isTemporaryName(name)) {
@@ -954,6 +1016,80 @@ function skipTableHints(tokens: Token[], start: number): number {
   return index;
 }
 
+function extractParameterSignature(tokens: Token[], start: number): { signature: string; names: string[]; next: number } {
+  const names: string[] = [];
+  if (tokens[start]?.type !== "lparen") {
+    return { signature: "", names, next: start };
+  }
+  const types: string[] = [];
+  let index = start + 1;
+  let depth = 1;
+  let current: Token[] = [];
+
+  const flush = (): void => {
+    if (current.length === 0) {
+      return;
+    }
+    let cursor = 0;
+    while (PARAM_MODES.has(current[cursor]?.upper ?? "")) {
+      cursor += 1;
+    }
+    const nameToken = current[cursor];
+    if (isNameToken(nameToken) && nameToken.type === "word" && nameToken.value.startsWith("@")) {
+      names.push(normalizePart(nameToken.value.slice(1)));
+      cursor += 1;
+    } else if (isNameToken(nameToken)) {
+      names.push(normalizePart(nameToken.value));
+      cursor += 1;
+    }
+    while (PARAM_MODES.has(current[cursor]?.upper ?? "")) {
+      cursor += 1;
+    }
+    const typeParts: string[] = [];
+    while (cursor < current.length) {
+      const token = current[cursor];
+      if (!token || token.upper === "DEFAULT" || token.value === ":=" || token.value === "=") {
+        break;
+      }
+      if (token.type !== "comma") {
+        typeParts.push(normalizePart(token.value) || token.value.toLowerCase());
+      }
+      cursor += 1;
+    }
+    types.push(typeParts.join(" ").replace(/\s+/g, " ").trim() || "unknown");
+    current = [];
+  };
+
+  while (index < tokens.length && depth > 0) {
+    const token = tokens[index];
+    if (!token) break;
+    if (token.type === "lparen") {
+      depth += 1;
+      current.push(token);
+    } else if (token.type === "rparen") {
+      depth -= 1;
+      if (depth === 0) {
+        flush();
+        index += 1;
+        break;
+      }
+      current.push(token);
+    } else if (token.type === "comma" && depth === 1) {
+      flush();
+    } else {
+      current.push(token);
+    }
+    index += 1;
+  }
+
+  return { signature: types.join(","), names, next: index };
+}
+
+function looksLikeStaticCursorQuery(token: Token | undefined): boolean {
+  if (!token) return false;
+  return token.upper === "SELECT" || token.upper === "WITH" || token.type === "lparen";
+}
+
 class SqlParser {
   private readonly tokens: Token[];
   private readonly filePath: string;
@@ -970,13 +1106,21 @@ class SqlParser {
   private readonly unresolvedReferences: string[] = [];
   private readonly syntaxAnomalies: SqlSyntaxAnomaly[];
   private readonly scopeStack: string[];
+  private readonly localNames = new Set<string>();
+  private readonly routineSignatures = new Map<string, string>();
   private currentScopeId: string;
   private currentPackageId: string | undefined;
+  private currentTypeId: string | undefined;
   private index = 0;
   private beginDepth = 0;
+  private parenDepth = 0;
   private statementCount = 0;
   private mappedStatementCount = 0;
+  private unmappedDefinitions = 0;
   private lastLine = 1;
+  private routineDeclarationOnly = false;
+  private usingBindMode = false;
+  private currentStatementMapped = false;
 
   constructor(
     filePath: string,
@@ -998,6 +1142,58 @@ class SqlParser {
   }
 
   parse(): SqlParseResult {
+    try {
+      this.parseInternal();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Parser recovered from an unexpected failure";
+      this.syntaxAnomalies.push({ line: this.lastLine, message: `Parser recovered: ${message}` });
+    }
+
+    if (this.scopeStack.length > 1) {
+      this.syntaxAnomalies.push({
+        line: this.lastLine,
+        message: "Unclosed block or truncated definition",
+      });
+    }
+    if (this.parenDepth > 0) {
+      this.syntaxAnomalies.push({
+        line: this.lastLine,
+        message: "Unclosed parenthesis",
+      });
+    }
+    this.finishStatement();
+    this.closeAllScopes(this.lastLine);
+    this.collapseUniqueOverloads();
+
+    const result: SqlParseResult = {
+      filePath: this.filePath,
+      dialect: this.dialect,
+      symbols: this.symbols,
+      dependencies: this.dedupeDependencies(),
+      dynamicSql: this.dynamicSql,
+      unresolvedReferences: [...new Set(this.unresolvedReferences)],
+      syntaxAnomalies: this.syntaxAnomalies,
+      dialectConfidence: this.dialectConfidence,
+      confidence: estimateSqlMappingConfidence(
+        {
+          dialect: this.dialect,
+          symbols: this.symbols,
+          dependencies: this.dependencies,
+          dynamicSql: this.dynamicSql,
+          unresolvedReferences: this.unresolvedReferences,
+          syntaxAnomalies: this.syntaxAnomalies,
+          dialectConfidence: this.dialectConfidence,
+          statementCount: this.statementCount,
+          mappedStatementCount: Math.min(this.mappedStatementCount, this.statementCount),
+          unmappedDefinitions: this.unmappedDefinitions,
+        },
+        this.options.confidenceThresholds,
+      ),
+    };
+    return result;
+  }
+
+  private parseInternal(): void {
     while (this.index < this.tokens.length) {
       const token = this.tokens[this.index];
       if (!token) break;
@@ -1010,15 +1206,42 @@ class SqlParser {
         continue;
       }
 
-      if (token.type === "other" && token.value === "/") {
+      if (token.type === "slash") {
         this.resetBatch(token.line);
         this.index += 1;
         continue;
       }
 
+      if (token.type === "include") {
+        this.parseInclude(token);
+        continue;
+      }
+
+      if (token.type === "lparen") {
+        this.parenDepth += 1;
+        this.index += 1;
+        continue;
+      }
+
+      if (token.type === "rparen") {
+        this.parenDepth = Math.max(0, this.parenDepth - 1);
+        this.closeTypeSpecMemberIfNeeded(token.line);
+        this.index += 1;
+        continue;
+      }
+
       if (token.type === "semicolon") {
+        this.finishStatement();
         this.ctes.clear();
+        this.closeDeclarationRoutine(token.line);
         this.closeLeafScope(token.line);
+        this.usingBindMode = false;
+        this.index += 1;
+        continue;
+      }
+
+      if (token.type === "comma" && this.inTypeSpecScope() && this.parenDepth === 1) {
+        this.closeTypeSpecMemberIfNeeded(token.line);
         this.index += 1;
         continue;
       }
@@ -1027,6 +1250,7 @@ class SqlParser {
         const next = this.tokens[this.index + 1]?.upper;
         if (next !== "TRANSACTION" && next !== "TRAN" && next !== "WORK") {
           this.beginDepth += 1;
+          this.routineDeclarationOnly = false;
         }
         this.index += 1;
         continue;
@@ -1049,13 +1273,12 @@ class SqlParser {
       }
 
       if (token.upper === "CREATE" && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseCreate();
         continue;
       }
 
       if (token.upper === "FROM" && token.type === "word") {
-        this.statementCount += 1;
         this.parseFromList("reads");
         continue;
       }
@@ -1077,49 +1300,55 @@ class SqlParser {
 
       if (token.upper === "REFERENCES" && token.type === "word") {
         this.index += 1;
-        this.consumeRelationTarget("reads");
+        this.parseRelationTarget("reads", false);
         continue;
       }
 
       if (token.upper === "INSERT" && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseInsert();
         continue;
       }
 
       if (token.upper === "UPDATE" && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseUpdate();
         continue;
       }
 
       if (token.upper === "DELETE" && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseDelete();
         continue;
       }
 
       if (token.upper === "MERGE" && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseMerge();
         continue;
       }
 
       if (token.upper === "TRUNCATE" && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseTruncate();
         continue;
       }
 
       if ((token.upper === "EXEC" || token.upper === "EXECUTE") && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseExecute();
         continue;
       }
 
       if ((token.upper === "CALL" || token.upper === "PERFORM") && token.type === "word") {
-        this.statementCount += 1;
+        this.beginStatement();
         this.parseCallLike();
+        continue;
+      }
+
+      if (token.upper === "OPEN" && token.type === "word") {
+        this.beginStatement();
+        this.parseOpen();
         continue;
       }
 
@@ -1133,12 +1362,25 @@ class SqlParser {
         continue;
       }
 
+      if (this.tryParseTypeMember()) {
+        continue;
+      }
+
       if (
         (token.upper === "PROCEDURE" || token.upper === "FUNCTION") &&
         token.type === "word" &&
-        this.inPackageScope()
+        (this.inPackageScope() || this.inTypeScope())
       ) {
         this.parsePackageMember(token.upper === "FUNCTION" ? "function" : "procedure");
+        continue;
+      }
+
+      if (this.tryCollectDeclaration()) {
+        continue;
+      }
+
+      if (CONTROL_STATEMENTS.has(token.upper) && token.type === "word") {
+        this.index += 1;
         continue;
       }
 
@@ -1149,43 +1391,34 @@ class SqlParser {
       this.index += 1;
     }
 
-    this.closeAllScopes(this.lastLine);
     if (this.beginDepth > 0) {
       this.syntaxAnomalies.push({
         line: this.lastLine,
         message: "Unclosed block or partial parse",
       });
     }
-
-    const result: SqlParseResult = {
-      filePath: this.filePath,
-      dialect: this.dialect,
-      symbols: this.symbols,
-      dependencies: this.dedupeDependencies(),
-      dynamicSql: this.dynamicSql,
-      unresolvedReferences: [...new Set(this.unresolvedReferences)],
-      syntaxAnomalies: this.syntaxAnomalies,
-      dialectConfidence: this.dialectConfidence,
-      confidence: estimateSqlMappingConfidence(
-        {
-          dialect: this.dialect,
-          symbols: this.symbols,
-          dependencies: this.dependencies,
-          dynamicSql: this.dynamicSql,
-          unresolvedReferences: this.unresolvedReferences,
-          syntaxAnomalies: this.syntaxAnomalies,
-          dialectConfidence: this.dialectConfidence,
-          statementCount: Math.max(this.statementCount, 1),
-          mappedStatementCount: this.mappedStatementCount,
-        },
-        this.options.confidenceThresholds,
-      ),
-    };
-    return result;
+    this.detectUnmappedDefinitions();
   }
 
   private current(): Token | undefined {
     return this.tokens[this.index];
+  }
+
+  private beginStatement(): void {
+    this.finishStatement();
+    this.statementCount += 1;
+    this.currentStatementMapped = false;
+  }
+
+  private finishStatement(): void {
+    if (this.currentStatementMapped) {
+      this.mappedStatementCount += 1;
+      this.currentStatementMapped = false;
+    }
+  }
+
+  private markMapped(): void {
+    this.currentStatementMapped = true;
   }
 
   private touchOpenRanges(line: number, column: number): void {
@@ -1224,6 +1457,20 @@ class SqlParser {
       current && (current.kind === "package" || current.kind === "package_body")
         ? current.id
         : this.findEnclosingPackage();
+    this.currentTypeId =
+      current && (current.kind === "type" || current.kind === "type_body")
+        ? current.id
+        : this.findEnclosingType();
+  }
+
+  private findEnclosingType(): string | undefined {
+    for (let i = this.scopeStack.length - 1; i >= 0; i -= 1) {
+      const symbol = this.symbolsById.get(this.scopeStack[i] ?? "");
+      if (symbol && (symbol.kind === "type" || symbol.kind === "type_body")) {
+        return symbol.id;
+      }
+    }
+    return undefined;
   }
 
   private findEnclosingPackage(): string | undefined {
@@ -1239,8 +1486,40 @@ class SqlParser {
   private closeLeafScope(line: number): void {
     const current = this.symbolsById.get(this.currentScopeId);
     if (!current) return;
-    if (current.kind === "table" || current.kind === "view" || current.kind === "materialized_view" || current.kind === "sequence" || current.kind === "synonym" || current.kind === "type") {
+    if (
+      current.kind === "table" ||
+      current.kind === "view" ||
+      current.kind === "materialized_view" ||
+      current.kind === "sequence" ||
+      current.kind === "synonym" ||
+      current.kind === "type" ||
+      (current.kind === "trigger" && this.beginDepth === 0)
+    ) {
+      if (current.kind === "type" && this.parenDepth > 0) {
+        return;
+      }
       this.popScope(line);
+    }
+  }
+
+  private closeDeclarationRoutine(line: number): void {
+    const current = this.symbolsById.get(this.currentScopeId);
+    if (!current) return;
+    if ((current.kind === "procedure" || current.kind === "function") && this.beginDepth === 0) {
+      const standalone = current.containerId === undefined;
+      if (this.routineDeclarationOnly || standalone) {
+        this.popScope(line);
+        this.routineDeclarationOnly = false;
+      }
+    }
+  }
+
+  private closeTypeSpecMemberIfNeeded(line: number): void {
+    const current = this.symbolsById.get(this.currentScopeId);
+    if (!current) return;
+    if ((current.kind === "procedure" || current.kind === "function") && this.inTypeSpecScope() && this.routineDeclarationOnly) {
+      this.popScope(line);
+      this.routineDeclarationOnly = false;
     }
   }
 
@@ -1251,10 +1530,22 @@ class SqlParser {
   }
 
   private resetBatch(line: number): void {
+    this.finishStatement();
+    if (this.parenDepth > 0) {
+      this.syntaxAnomalies.push({ line, message: "Unclosed parenthesis" });
+    }
+    if (this.beginDepth > 0) {
+      this.syntaxAnomalies.push({ line, message: "Unclosed block or partial parse" });
+    }
     this.closeAllScopes(line);
     this.ctes.clear();
     this.beginDepth = 0;
+    this.parenDepth = 0;
     this.currentPackageId = undefined;
+    this.currentTypeId = undefined;
+    this.routineDeclarationOnly = false;
+    this.usingBindMode = false;
+    this.localNames.clear();
   }
 
   private handleEnd(): void {
@@ -1270,20 +1561,57 @@ class SqlParser {
     }
     const current = this.symbolsById.get(this.currentScopeId);
     if (
+      closer &&
+      isNameToken(this.current()) &&
+      current &&
+      closer !== current.name.toUpperCase() &&
+      closer !== "BODY" &&
+      closer !== "GO" &&
+      closer !== "LANGUAGE"
+    ) {
+      const parent = this.symbolsById.get(this.scopeStack[this.scopeStack.length - 2] ?? "");
+      const matchesParent = parent !== undefined && closer === parent.name.toUpperCase();
+      if (
+        !matchesParent &&
+        (current.kind === "procedure" ||
+          current.kind === "function" ||
+          current.kind === "package" ||
+          current.kind === "package_body" ||
+          current.kind === "type_body")
+      ) {
+        this.syntaxAnomalies.push({
+          line: endLine,
+          message: `Mismatched END name ${this.current()?.value ?? closer}`,
+        });
+      }
+    }
+    if (
       current &&
       this.beginDepth === 0 &&
       (current.kind === "procedure" ||
         current.kind === "function" ||
         current.kind === "trigger" ||
         current.kind === "package" ||
-        current.kind === "package_body")
+        current.kind === "package_body" ||
+        current.kind === "type_body")
     ) {
       this.popScope(endLine);
+      this.routineDeclarationOnly = false;
     }
   }
 
   private inPackageScope(): boolean {
     return this.currentPackageId !== undefined;
+  }
+
+  private inTypeScope(): boolean {
+    return this.currentTypeId !== undefined;
+  }
+
+  private inTypeSpecScope(): boolean {
+    const typeId = this.currentTypeId;
+    if (!typeId) return false;
+    return this.symbolsById.get(typeId)?.kind === "type";
   }
 
   private parseWithClause(): void {
@@ -1378,6 +1706,8 @@ class SqlParser {
 
     const typeToken = this.current();
     if (!typeToken || typeToken.type !== "word") {
+      this.unmappedDefinitions += 1;
+      this.syntaxAnomalies.push({ line: createLine, message: "Truncated CREATE statement" });
       return;
     }
 
@@ -1396,6 +1726,7 @@ class SqlParser {
     } else if (typeToken.upper === "TYPE") {
       this.index += 1;
       if (this.current()?.upper === "BODY") {
+        kind = "type_body";
         this.index += 1;
       }
     } else if (kind) {
@@ -1414,11 +1745,21 @@ class SqlParser {
 
     const qualified = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
     if (!qualified) {
+      this.unmappedDefinitions += 1;
+      this.syntaxAnomalies.push({ line: createLine, message: "Truncated CREATE statement" });
       return;
     }
     this.index = qualified.next;
 
-    const symbolId = packageBody ? `${qualified.name.id}.body` : qualified.name.id;
+    const typeBody = kind === "type_body";
+    let symbolId = packageBody || typeBody ? `${qualified.name.id}.body` : qualified.name.id;
+    if (kind === "procedure" || kind === "function") {
+      const params = extractParameterSignature(this.tokens, this.index);
+      for (const name of params.names) {
+        this.localNames.add(name);
+      }
+      symbolId = this.allocateRoutineId(qualified.name.id, params.signature, createLine);
+    }
     const signature = this.captureSignature(createIndex);
     const symbol: SqlSymbol = {
       id: symbolId,
@@ -1436,15 +1777,22 @@ class SqlParser {
     if (signature) symbol.signature = signature;
     if (createToken?.docComment) symbol.docComment = createToken.docComment;
     this.addSymbol(symbol);
-    this.mappedStatementCount += 1;
+    this.markMapped();
 
     this.pushScope(symbolId);
     if (kind === "package" || kind === "package_body") {
       this.currentPackageId = symbolId;
     }
+    if (kind === "type" || kind === "type_body") {
+      this.currentTypeId = symbolId;
+    }
     this.ctes.clear();
+    this.routineDeclarationOnly = false;
 
     if (packageBody) {
+      this.addDependency(symbolId, qualified.name.id, "implements", createLine);
+    }
+    if (typeBody) {
       this.addDependency(symbolId, qualified.name.id, "implements", createLine);
     }
 
@@ -1482,6 +1830,9 @@ class SqlParser {
     while (this.index < limit) {
       const token = this.current();
       if (!token) break;
+      if (token.type === "semicolon" || token.type === "slash" || token.upper === "GO") {
+        return;
+      }
       if (token.upper === "AS" || token.upper === "BEGIN" || token.upper === "DECLARE" || token.upper === "FOR") {
         if (token.upper === "FOR" && this.tokens[this.index + 1]?.upper === "EACH") {
           this.index += 1;
@@ -1525,8 +1876,18 @@ class SqlParser {
     }
     this.index = qualified.next;
 
-    const packageId = this.currentPackageId;
-    const memberId = packageId ? `${packageId.replace(/\.body$/, "")}.${qualified.name.name}` : qualified.name.id;
+    this.recoverOpenRoutine(line);
+    this.beginStatement();
+    const params = extractParameterSignature(this.tokens, this.index);
+    this.index = Math.max(this.index, params.next);
+    this.localNames.clear();
+    for (const name of params.names) {
+      this.localNames.add(name);
+    }
+
+    const packageId = this.currentPackageId ?? this.currentTypeId;
+    const baseId = packageId ? `${packageId.replace(/\.body$/, "")}.${qualified.name.name}` : qualified.name.id;
+    const memberId = this.allocateRoutineId(baseId, params.signature, line);
     const signature = this.captureSignature(startIndex);
     const symbol: SqlSymbol = {
       id: memberId,
@@ -1544,7 +1905,20 @@ class SqlParser {
     if (signature) symbol.signature = signature;
     if (token?.docComment) symbol.docComment = token.docComment;
     this.addSymbol(symbol);
+    this.markMapped();
     this.pushScope(memberId);
+
+    const headerLimit = Math.min(this.tokens.length, this.index + 48);
+    let expectsBody = false;
+    for (let cursor = this.index; cursor < headerLimit; cursor += 1) {
+      const look = this.tokens[cursor];
+      if (!look || look.type === "semicolon") break;
+      if (look.upper === "IS" || look.upper === "AS") {
+        expectsBody = true;
+        break;
+      }
+    }
+    this.routineDeclarationOnly = !expectsBody;
   }
 
   private parseFromList(kind: SqlEdgeKind): void {
@@ -1563,13 +1937,43 @@ class SqlParser {
 
   private parseUsing(): void {
     this.index += 1;
-    if (this.current()?.type === "lparen") {
+    const next = this.current();
+    if (this.usingBindMode) {
+      this.skipBindList();
+      this.usingBindMode = false;
       return;
     }
-    this.parseRelationTarget("reads");
+    if (next && USING_NON_RELATION.has(next.upper)) {
+      return;
+    }
+    if (next?.type === "lparen") {
+      return;
+    }
+    this.parseRelationTarget("reads", true);
   }
 
-  private parseRelationTarget(kind: SqlEdgeKind): void {
+  private skipBindList(): void {
+    while (this.current()) {
+      const token = this.current();
+      if (!token) break;
+      if (token.type === "semicolon" || token.upper === "RETURNING") {
+        break;
+      }
+      if (token.type === "lparen") {
+        this.index = skipBalancedParens(this.tokens, this.index);
+        this.parenDepth = Math.max(0, this.parenDepth);
+        continue;
+      }
+      this.index += 1;
+      if (this.current()?.type === "comma") {
+        this.index += 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  private parseRelationTarget(kind: SqlEdgeKind, allowCalls = true): void {
     while (this.current() && JOIN_PREFIXES.has(this.current()!.upper)) {
       this.index += 1;
     }
@@ -1607,14 +2011,14 @@ class SqlParser {
       return;
     }
 
-    const followedByCall = this.tokens[qualified.next]?.type === "lparen";
+    const followedByCall = allowCalls && this.tokens[qualified.next]?.type === "lparen";
     if (!isExcludedName(qualified.name.name, this.ctes) && !isTemporaryName(qualified.name.name)) {
-      if (followedByCall) {
+      if (followedByCall && !this.isLocalMethodCall(qualified.name)) {
         this.addQualifiedDependency(this.currentScopeId, qualified.name, "calls");
-      } else {
+      } else if (!followedByCall) {
         this.addQualifiedDependency(this.currentScopeId, qualified.name, kind);
       }
-      this.mappedStatementCount += 1;
+      this.markMapped();
     }
 
     this.index = qualified.next;
@@ -1680,7 +2084,7 @@ class SqlParser {
     }
     if (!isExcludedName(qualified.name.name, this.ctes) && !isTemporaryName(qualified.name.name)) {
       this.addQualifiedDependency(this.currentScopeId, qualified.name, "writes");
-      this.mappedStatementCount += 1;
+      this.markMapped();
     }
     this.index = qualified.next;
     this.index = skipTableHints(this.tokens, this.index);
@@ -1694,6 +2098,8 @@ class SqlParser {
     if (keyword?.upper === "EXECUTE" && this.current()?.upper === "IMMEDIATE") {
       this.recordDynamicSql("execute_immediate", line, "EXECUTE IMMEDIATE");
       this.index += 1;
+      this.inspectDynamicSqlLiteral();
+      this.usingBindMode = true;
       return;
     }
     if (this.current()?.upper === "AS") {
@@ -1748,9 +2154,13 @@ class SqlParser {
       this.index = qualified.next;
       return;
     }
+    if (this.isLocalMethodCall(qualified.name) || CONTROL_STATEMENTS.has(qualified.name.name.toUpperCase())) {
+      this.index = qualified.next;
+      return;
+    }
     if (!isExcludedName(qualified.name.name, this.ctes) && !BUILTIN_ROUTINES.has(qualified.name.name.toUpperCase())) {
       this.addQualifiedDependency(this.currentScopeId, qualified.name, "calls");
-      this.mappedStatementCount += 1;
+      this.markMapped();
     }
     this.index = qualified.next;
   }
@@ -1760,7 +2170,12 @@ class SqlParser {
     if (!isNameToken(token) || token.type !== "word") {
       return false;
     }
-    if (STATEMENT_STARTERS.has(token.upper) || EXCLUDED_NAMES.has(token.upper) || BUILTIN_ROUTINES.has(token.upper)) {
+    if (
+      STATEMENT_STARTERS.has(token.upper) ||
+      EXCLUDED_NAMES.has(token.upper) ||
+      BUILTIN_ROUTINES.has(token.upper) ||
+      CONTROL_STATEMENTS.has(token.upper)
+    ) {
       return false;
     }
 
@@ -1798,12 +2213,32 @@ class SqlParser {
       return false;
     }
 
-    if (qualified.name.parts.length === 1 && after?.type !== "lparen" && after?.type !== "semicolon") {
+    if (after?.type !== "lparen" && after?.type !== "semicolon" && after !== undefined) {
       return false;
+    }
+
+    let afterCall = qualified.next;
+    if (after?.type === "lparen") {
+      afterCall = skipBalancedParens(this.tokens, qualified.next);
+    }
+    const following = this.tokens[afterCall];
+    if (following?.value === ":=" || following?.value === ":") {
+      this.index = afterCall;
+      if (this.current()?.value === ":") {
+        this.index += 1;
+        if (this.current()?.value === "=") this.index += 1;
+      }
+      return true;
+    }
+
+    if (this.isLocalMethodCall(qualified.name) || CONTROL_STATEMENTS.has(qualified.name.name.toUpperCase())) {
+      this.index = afterCall;
+      return true;
     }
 
     if (!isExcludedName(qualified.name.name, this.ctes)) {
       this.addQualifiedDependency(this.currentScopeId, qualified.name, "calls");
+      this.markMapped();
     }
     this.index = qualified.next;
     if (this.current()?.type === "lparen") {
@@ -1816,9 +2251,348 @@ class SqlParser {
     this.dynamicSql.push({ kind, line, detail });
   }
 
+  private parseInclude(token: Token): void {
+    this.beginStatement();
+    const target = token.value.replace(/\\/g, "/");
+    this.addDependency(`file:${this.filePath}`, target, "includes", token.line);
+    this.markMapped();
+    if (!this.symbols.some((symbol) => symbol.kind === "script")) {
+      this.addSymbol({
+        id: `file:${this.filePath}`,
+        name: this.filePath.split(/[\\/]/).pop() ?? this.filePath,
+        kind: "script",
+        line: token.line,
+        startLine: 1,
+        endLine: token.line,
+        dialect: this.dialect,
+        qualifiedName: this.filePath,
+      });
+    }
+    this.index += 1;
+    this.finishStatement();
+  }
+
+  private parseOpen(): void {
+    this.index += 1;
+    const cursor = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
+    if (cursor) {
+      this.index = cursor.next;
+    }
+    if (this.current()?.upper !== "FOR") {
+      return;
+    }
+    this.index += 1;
+    if (looksLikeStaticCursorQuery(this.current())) {
+      return;
+    }
+    if (this.current()?.upper === "EXECUTE") {
+      this.recordDynamicSql("open_for_execute", this.lastLine, "OPEN ... FOR EXECUTE");
+      this.index += 1;
+      this.inspectDynamicSqlLiteral();
+      this.usingBindMode = true;
+      return;
+    }
+    this.recordDynamicSql("open_for", this.lastLine, "OPEN ... FOR <dynamic>");
+    if (this.current()?.type === "string") {
+      this.inspectDynamicSqlLiteral();
+    } else if (isNameToken(this.current())) {
+      this.index += 1;
+    }
+    this.usingBindMode = true;
+  }
+
+  private inspectDynamicSqlLiteral(): void {
+    const token = this.current();
+    if (!token || token.type !== "string") {
+      return;
+    }
+    const sql = token.value;
+    this.index += 1;
+    if (this.filePath.includes("#dynamic")) {
+      return;
+    }
+    const nested = parseSqlFile(`${this.filePath}#dynamic`, sql, {
+      defaultDialect: this.dialect,
+      ...(this.defaultSchema ? { defaultSchema: this.defaultSchema } : {}),
+    });
+    for (const symbol of nested.symbols) {
+      if (symbol.kind === "table" || symbol.kind === "view" || symbol.kind === "materialized_view") {
+        this.addDependency(this.currentScopeId, symbol.id, "writes", token.line);
+        this.markMapped();
+      }
+    }
+    for (const dependency of nested.dependencies) {
+      const kind = dependency.kind === "includes" ? "reads" : dependency.kind;
+      this.addDependency(this.currentScopeId, dependency.targetId, kind, token.line);
+    }
+  }
+
+  private tryParseTypeMember(): boolean {
+    if (!this.inTypeScope()) {
+      return false;
+    }
+    const token = this.current();
+    if (!token || token.type !== "word") {
+      return false;
+    }
+    if (!TYPE_MEMBER_PREFIXES.has(token.upper) && token.upper !== "FUNCTION" && token.upper !== "PROCEDURE") {
+      return false;
+    }
+
+    let cursor = this.index;
+    let sawRoutine = false;
+    let kind: "procedure" | "function" = "function";
+    while (cursor < this.tokens.length && cursor < this.index + 8) {
+      const look = this.tokens[cursor];
+      if (!look) break;
+      if (look.upper === "FUNCTION") {
+        sawRoutine = true;
+        kind = "function";
+        cursor += 1;
+        break;
+      }
+      if (look.upper === "PROCEDURE") {
+        sawRoutine = true;
+        kind = "procedure";
+        cursor += 1;
+        break;
+      }
+      if (!TYPE_MEMBER_PREFIXES.has(look.upper)) {
+        break;
+      }
+      cursor += 1;
+    }
+    if (!sawRoutine) {
+      return false;
+    }
+    this.recoverOpenRoutine(token.line);
+    this.beginStatement();
+    const startIndex = this.index;
+    this.index = cursor;
+    const qualified = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
+    if (!qualified) {
+      this.unmappedDefinitions += 1;
+      return true;
+    }
+    this.index = qualified.next;
+    const params = extractParameterSignature(this.tokens, this.index);
+    this.index = Math.max(this.index, params.next);
+    this.localNames.clear();
+    this.localNames.add("self");
+    for (const name of params.names) {
+      this.localNames.add(name);
+    }
+    const typeId = this.currentTypeId ?? qualified.name.id;
+    let baseId = `${typeId.replace(/\.body$/, "")}.${qualified.name.name}`;
+    if (typeId.endsWith(".body") && this.symbolsById.has(baseId)) {
+      baseId = `${typeId}.${qualified.name.name}`;
+    }
+    const memberId = this.allocateRoutineId(baseId, params.signature, token.line);
+    const symbol: SqlSymbol = {
+      id: memberId,
+      name: qualified.name.name,
+      kind,
+      line: token.line,
+      startLine: token.line,
+      endLine: token.line,
+      dialect: this.dialect,
+      qualifiedName: memberId,
+    };
+    if (this.currentTypeId) symbol.containerId = this.currentTypeId;
+    if (token.column) symbol.startColumn = token.column;
+    const signature = this.captureSignature(startIndex);
+    if (signature) symbol.signature = signature;
+    this.addSymbol(symbol);
+    this.markMapped();
+    this.pushScope(memberId);
+    this.routineDeclarationOnly = this.inTypeSpecScope();
+    return true;
+  }
+
+  private tryCollectDeclaration(): boolean {
+    const current = this.symbolsById.get(this.currentScopeId);
+    if (!current) return false;
+    if (
+      current.kind !== "procedure" &&
+      current.kind !== "function" &&
+      current.kind !== "package" &&
+      current.kind !== "package_body" &&
+      current.kind !== "trigger" &&
+      current.kind !== "type_body"
+    ) {
+      return false;
+    }
+    if (this.beginDepth > 0) {
+      return false;
+    }
+    const token = this.current();
+    if (!isNameToken(token) || token.type !== "word") {
+      return false;
+    }
+    if (STATEMENT_STARTERS.has(token.upper) || EXCLUDED_NAMES.has(token.upper) || TYPE_MEMBER_PREFIXES.has(token.upper)) {
+      return false;
+    }
+    const next = this.tokens[this.index + 1];
+    if (next && (next.type === "word" || next.type === "identifier" || next.upper === "CONSTANT")) {
+      this.localNames.add(normalizePart(token.value));
+    }
+    return false;
+  }
+
+  private isLocalMethodCall(name: QualifiedName): boolean {
+    if (name.parts.length >= 2) {
+      const owner = name.parts[0] ?? "";
+      if (this.localNames.has(owner) || owner === "self") {
+        return true;
+      }
+      if (COLLECTION_METHODS.has(name.name.toUpperCase()) && name.parts.length === 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recoverOpenRoutine(line: number): void {
+    const current = this.symbolsById.get(this.currentScopeId);
+    if (!current) return;
+    if ((current.kind === "procedure" || current.kind === "function") && (this.beginDepth > 0 || !this.routineDeclarationOnly)) {
+      this.syntaxAnomalies.push({
+        line,
+        message: `Unclosed block before next routine; previous ${current.kind} ${current.name} was left open`,
+      });
+      this.popScope(line);
+      this.beginDepth = 0;
+    }
+  }
+
+  private allocateRoutineId(baseId: string, signature: string, startLine: number): string {
+    const existingSameSignature = this.symbols.find((symbol) => {
+      if (symbol.kind !== "procedure" && symbol.kind !== "function") {
+        return false;
+      }
+      const symbolBase = symbol.id.replace(/\([^)]*\)$/, "");
+      if (symbolBase !== baseId && symbol.id !== baseId) {
+        return false;
+      }
+      return (this.routineSignatures.get(symbol.id) ?? "") === signature;
+    });
+    if (existingSameSignature) {
+      return existingSameSignature.id;
+    }
+
+    const siblings = this.symbols.filter((symbol) => {
+      if (symbol.kind !== "procedure" && symbol.kind !== "function") {
+        return false;
+      }
+      const symbolBase = symbol.id.replace(/\([^)]*\)$/, "");
+      return symbolBase === baseId || symbol.id === baseId;
+    });
+
+    if (siblings.length === 0) {
+      this.routineSignatures.set(baseId, signature);
+      return baseId;
+    }
+
+    for (const sibling of siblings) {
+      if (sibling.id === baseId) {
+        const siblingSig = this.routineSignatures.get(sibling.id) || String(sibling.startLine);
+        const renamed = `${baseId}(${siblingSig})`;
+        this.renameSymbol(sibling, renamed, 1);
+        this.routineSignatures.set(renamed, this.routineSignatures.get(baseId) ?? siblingSig);
+      }
+    }
+    const key = signature || String(startLine);
+    const nextId = `${baseId}(${key})`;
+    this.routineSignatures.set(nextId, signature);
+    return nextId;
+  }
+
+  private renameSymbol(symbol: SqlSymbol, nextId: string, overload: number): void {
+    const previous = symbol.id;
+    this.symbolsById.delete(previous);
+    this.symbolIds.delete(`${previous}|${symbol.kind}`);
+    symbol.id = nextId;
+    symbol.qualifiedName = nextId;
+    symbol.overload = overload;
+    this.symbolsById.set(nextId, symbol);
+    this.symbolIds.add(`${nextId}|${symbol.kind}`);
+    for (let i = 0; i < this.scopeStack.length; i += 1) {
+      if (this.scopeStack[i] === previous) {
+        this.scopeStack[i] = nextId;
+      }
+    }
+    if (this.currentScopeId === previous) {
+      this.currentScopeId = nextId;
+    }
+    for (const dependency of this.dependencies) {
+      if (dependency.sourceId === previous) {
+        dependency.sourceId = nextId;
+      }
+    }
+  }
+
+  private collapseUniqueOverloads(): void {
+    const byBase = new Map<string, SqlSymbol[]>();
+    for (const symbol of this.symbols) {
+      if (symbol.kind !== "procedure" && symbol.kind !== "function") continue;
+      const base = symbol.id.replace(/\([^)]*\)$/, "");
+      const list = byBase.get(base) ?? [];
+      list.push(symbol);
+      byBase.set(base, list);
+    }
+    for (const [base, group] of byBase) {
+      if (group.length === 1) {
+        const only = group[0];
+        if (only && only.id !== base) {
+          this.renameSymbol(only, base, 1);
+          delete only.overload;
+        }
+      } else {
+        group.forEach((symbol, index) => {
+          symbol.overload = index + 1;
+        });
+      }
+    }
+  }
+
+  private detectUnmappedDefinitions(): void {
+    let memberKeywords = 0;
+    for (let i = 0; i < this.tokens.length; i += 1) {
+      const token = this.tokens[i];
+      if (!token) continue;
+      if (token.upper === "MEMBER" || token.upper === "CONSTRUCTOR") {
+        memberKeywords += 1;
+      } else if (
+        token.upper === "STATIC" &&
+        (this.tokens[i + 1]?.upper === "FUNCTION" || this.tokens[i + 1]?.upper === "PROCEDURE")
+      ) {
+        memberKeywords += 1;
+      }
+    }
+    const typeMembers = this.symbols.filter((symbol) => {
+      if (!symbol.containerId) return false;
+      const container = this.symbolsById.get(symbol.containerId);
+      return container?.kind === "type" || container?.kind === "type_body";
+    });
+    if (memberKeywords > 0 && typeMembers.length === 0) {
+      this.unmappedDefinitions += memberKeywords;
+      this.syntaxAnomalies.push({
+        line: 1,
+        message: "Object type members were present but not mapped",
+      });
+    }
+  }
+
   private addSymbol(symbol: SqlSymbol): void {
     const key = `${symbol.id}|${symbol.kind}`;
     if (this.symbolIds.has(key)) {
+      const existing = this.symbolsById.get(symbol.id);
+      if (existing && (existing.kind === "procedure" || existing.kind === "function")) {
+        existing.startLine = Math.min(existing.startLine, symbol.startLine);
+        existing.line = existing.startLine;
+        if (symbol.signature) existing.signature = symbol.signature;
+        if (symbol.containerId) existing.containerId = symbol.containerId;
+      }
       return;
     }
     this.symbolIds.add(key);
@@ -1872,16 +2646,45 @@ export function parseSqlFile(
   content: string,
   options: SqlPluginOptions = {},
 ): SqlParseResult {
-  const fallback = options.defaultDialect ?? "generic";
-  const detection = detectDialectDetailed(filePath, content, fallback);
-  const tokenized = tokenizeSqlDetailed(content);
-  const parser = new SqlParser(
-    filePath,
-    tokenized.tokens,
-    detection.dialect,
-    detection.confidence,
-    options,
-    tokenized.anomalies,
-  );
-  return parser.parse();
+  try {
+    const fallback = options.defaultDialect ?? "generic";
+    const detection = detectDialectDetailed(filePath, content, fallback);
+    const tokenized = tokenizeSqlDetailed(content);
+    const parser = new SqlParser(
+      filePath,
+      tokenized.tokens,
+      detection.dialect,
+      detection.confidence,
+      options,
+      tokenized.anomalies,
+    );
+    return parser.parse();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Parser recovered from an unexpected failure";
+    const anomalies = [{ line: 1, message: `Parser recovered: ${message}` }];
+    return {
+      filePath,
+      dialect: options.defaultDialect ?? "generic",
+      symbols: [],
+      dependencies: [],
+      dynamicSql: [],
+      unresolvedReferences: [],
+      syntaxAnomalies: anomalies,
+      dialectConfidence: 0,
+      confidence: estimateSqlMappingConfidence(
+        {
+          dialect: options.defaultDialect ?? "generic",
+          symbols: [],
+          dependencies: [],
+          dynamicSql: [],
+          unresolvedReferences: [],
+          syntaxAnomalies: anomalies,
+          dialectConfidence: 0,
+          statementCount: 0,
+          mappedStatementCount: 0,
+        },
+        options.confidenceThresholds,
+      ),
+    };
+  }
 }

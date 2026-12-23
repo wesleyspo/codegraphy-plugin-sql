@@ -2,7 +2,7 @@
 
 Multi-dialect SQL static analysis plugin for [CodeGraphy](https://codegraphy.dev). It indexes Oracle PL/SQL, SQL Server T-SQL, and PostgreSQL / Amazon Aurora PL/pgSQL so agents can trace tables, views, routines, packages, and triggers without dumping entire scripts into context.
 
-The parser is self-contained: no `node-sql-parser` or other runtime SQL engines. Tokenization and parsing are single-pass and linear, including comments, string literals, T-SQL `GO` batches, Oracle `/` terminators, package-body members, and PostgreSQL dollar quotes.
+The parser is self-contained: no `node-sql-parser` or other runtime SQL engines. Tokenization and parsing are single-pass and linear, including comments, string literals, T-SQL `GO` batches, Oracle `/` terminators, package-body members, object-type members, overloaded routines, SQL*Plus includes, and PostgreSQL dollar quotes.
 
 ## Requirements
 
@@ -66,7 +66,7 @@ Workspace options are merged from the descriptor `defaultOptions` and the worksp
       "options": {
         "defaultDialect": "oracle",
         "defaultSchema": "HR",
-        "extensions": [".sql", ".pks", ".pkb", ".pls", ".plb", ".prc", ".fnc", ".trg"],
+        "extensions": [".sql", ".pks", ".pkb", ".pls", ".plb", ".prc", ".fnc", ".trg", ".tps", ".tpb"],
         "confidenceThresholds": { "high": 80, "medium": 50 }
       }
     }
@@ -88,7 +88,7 @@ If `defaultSchema` is omitted, T-SQL names default to `dbo` and PostgreSQL names
 
 | Dialect | Typical files | Signals used for detection |
 | --- | --- | --- |
-| Oracle PL/SQL | `.pks`, `.pkb`, `.pls`, `.plb`, `.prc`, `.fnc`, `.trg`, `.sql` | `PACKAGE` / `PACKAGE BODY`, `VARCHAR2`, `SYSDATE`, `NVL`, `DBMS_OUTPUT` |
+| Oracle PL/SQL | `.pks`, `.pkb`, `.pls`, `.plb`, `.prc`, `.fnc`, `.trg`, `.tps`, `.tpb`, `.sql` | `PACKAGE` / `PACKAGE BODY`, `EDITIONABLE`, `TYPE BODY`, `VARCHAR2`, `EXECUTE IMMEDIATE`, `SET DEFINE OFF`, `"SCHEMA"."OBJECT"`, `oracle/` paths |
 | SQL Server T-SQL | `.sql` | `GO`, `SET NOCOUNT`, `NVARCHAR`, `[dbo].`, `CREATE OR ALTER PROC` |
 | PostgreSQL / Aurora PL/pgSQL | `.sql` | `LANGUAGE plpgsql`, `$$` / `$tag$`, `PERFORM`, `JSONB`, `::type` |
 
@@ -103,7 +103,7 @@ If `defaultSchema` is omitted, T-SQL names default to `dbo` and PostgreSQL names
 | Function | `function` |
 | Package / package body | `package`, `package_body` |
 | Trigger | `trigger` |
-| Sequence / type / synonym | `sequence`, `type`, `synonym` |
+| Sequence / type / type body / synonym / SQL*Plus script | `sequence`, `type`, `type_body`, `synonym`, `script` |
 
 | Parser edge | CodeGraphy kind | SQL sources |
 | --- | --- | --- |
@@ -111,9 +111,10 @@ If `defaultSchema` is omitted, T-SQL names default to `dbo` and PostgreSQL names
 | `writes` | `sql:writes` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` |
 | `calls` | `call` | `EXEC`, `EXECUTE`, `CALL`, `PERFORM`, package/procedure invocations |
 | `triggers_on` | `sql:triggers_on` | `CREATE TRIGGER ... ON <table>` |
-| `implements` | `implements` | `CREATE PACKAGE BODY` → package specification |
+| `implements` | `implements` | `CREATE PACKAGE BODY` → package specification, `CREATE TYPE BODY` → type specification |
+| `includes` | `include` | SQL*Plus `@file.sql` / `@@file.sql` |
 
-Node and symbol IDs are prefixed with `sql:` (for example `sql:dbo.usp_sync_orders`). Package members use `sql:hr_pkg.sync_emp` and `containerId`. Each symbol carries `range.startLine` / `range.endLine` so agents can open only that slice.
+Node and symbol IDs are prefixed with `sql:` (for example `sql:dbo.usp_sync_orders`). Package members use `sql:hr_pkg.sync_emp` and `containerId`. Overloaded routines keep distinct IDs such as `sql:catalog_pkg.location_desc(number)`. Each symbol carries `range.startLine` / `range.endLine` so agents can open only that slice.
 
 The plugin also uses Core lifecycle hooks:
 
@@ -134,7 +135,7 @@ Every `parseSqlFile` result includes `confidence`:
 | `metrics` | statements, dynamic SQL, unresolved refs, anomalies, dialect confidence |
 | `reasons` | Concrete uncertainty factors |
 
-Dynamic SQL (`EXECUTE IMMEDIATE`, `DBMS_SQL`, `sp_executesql`, `EXEC(@sql)`, PostgreSQL `EXECUTE` / `format`) always recommends `read-source-directly`.
+Dynamic SQL (`EXECUTE IMMEDIATE`, `OPEN cursor FOR variable`, `DBMS_SQL`, `sp_executesql`, `EXEC(@sql)`, PostgreSQL `EXECUTE` / `OPEN ... FOR EXECUTE` / `format`) always recommends `read-source-directly`. Scripts with nothing mapped score `low`.
 
 Post-index audit:
 
@@ -201,6 +202,19 @@ END hr_pkg;
 ```
 
 Expected edges include `hr_pkg.body -[implements]-> hr_pkg`, writes to `emp_audit`, and reads from `employees` / `departments`. `sync_emp` is scoped to the package and exposes a line range.
+
+## Model scripts
+
+Reusable fixtures live under [`examples/`](examples/README.md):
+
+- `examples/oracle`, `examples/tsql`, `examples/postgres` — clean enterprise-style scripts
+- `examples/errors` — intentionally malformed scripts used to verify crash-free recovery and confidence calibration
+
+```bash
+npm run build
+node dist/cli.js examples/oracle --dialect oracle
+node dist/cli.js examples/errors
+```
 
 ## Development
 

@@ -8,18 +8,31 @@ const ORACLE_EXTENSIONS = new Set([
   ".prc",
   ".fnc",
   ".trg",
+  ".tps",
+  ".tpb",
 ]);
 
 const ORACLE_PATTERNS: ReadonlyArray<{ pattern: RegExp; weight: number }> = [
   { pattern: /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE(?:\s+BODY)?\b/i, weight: 8 },
+  { pattern: /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:NON)?EDITIONABLE\s+(?:PROCEDURE|FUNCTION|PACKAGE|TRIGGER|VIEW|TYPE|SYNONYM)\b/i, weight: 8 },
+  { pattern: /\b(?:NON)?EDITIONABLE\b/i, weight: 6 },
+  { pattern: /\bTYPE\s+BODY\b/i, weight: 7 },
+  { pattern: /\bMATERIALIZED\s+VIEW\b/i, weight: 4 },
   { pattern: /\bVARCHAR2\b/i, weight: 4 },
   { pattern: /\bNUMBER\s*\(/i, weight: 3 },
   { pattern: /\bSYSDATE\b/i, weight: 3 },
   { pattern: /\bNVL\s*\(/i, weight: 3 },
-  { pattern: /\bDBMS_OUTPUT\b/i, weight: 5 },
+  { pattern: /\bDBMS_[A-Z0-9_]+/i, weight: 5 },
   { pattern: /\bPRAGMA\s+AUTONOMOUS_TRANSACTION\b/i, weight: 6 },
   { pattern: /\b(?:FROM|INTO)\s+DUAL\b/i, weight: 4 },
   { pattern: /\b(?:ELSIF|END\s+IF)\b/i, weight: 1 },
+  { pattern: /\bEXECUTE\s+IMMEDIATE\b/i, weight: 7 },
+  { pattern: /\bSYS_REFCURSOR\b/i, weight: 6 },
+  { pattern: /\bSET\s+DEFINE\s+OFF\b/i, weight: 7 },
+  { pattern: /"[A-Z0-9_$#]+"\s*\.\s*"[A-Z0-9_$#]+"/, weight: 5 },
+  { pattern: /^\s*\/\s*$/m, weight: 4 },
+  { pattern: /\b(?:BULK\s+COLLECT|FORALL|SQL%ROWCOUNT)\b/i, weight: 4 },
+  { pattern: /\b(?:PLS_INTEGER|BINARY_INTEGER)\b/i, weight: 4 },
 ];
 
 const TSQL_PATTERNS: ReadonlyArray<{ pattern: RegExp; weight: number }> = [
@@ -66,6 +79,11 @@ function extensionOf(filePath: string): string {
   return dot >= 0 ? base.slice(dot).toLowerCase() : "";
 }
 
+function pathLooksOracle(filePath: string): boolean {
+  const normalized = `/${filePath.replace(/\\/g, "/").toLowerCase()}/`;
+  return normalized.includes("/oracle/");
+}
+
 function score(content: string, patterns: ReadonlyArray<{ pattern: RegExp; weight: number }>): number {
   let total = 0;
   for (const { pattern, weight } of patterns) {
@@ -93,7 +111,7 @@ function dialectConfidence(best: number, second: number, exclusiveExtension: boo
 }
 
 /**
- * Detect the SQL dialect from a file extension and content heuristics.
+ * Detect the SQL dialect from a file extension, path, and content heuristics.
  * Oracle-only extensions win immediately. `.sql` files are scored; ties and
  * empty scores fall back to `fallback`.
  */
@@ -110,16 +128,26 @@ export function detectDialectDetailed(
     postgres: score(content, POSTGRES_PATTERNS),
   };
 
+  if (pathLooksOracle(filePath)) {
+    scores.oracle += 8;
+  }
+
   if (ORACLE_EXTENSIONS.has(extension)) {
     return { dialect: "oracle", confidence: 100, scores };
   }
 
   if (extension !== ".sql" && extension !== "") {
-    return {
-      dialect: resolvedFallback,
-      confidence: resolvedFallback === "generic" ? 35 : 60,
-      scores,
-    };
+    const rankedUnknown = [scores.oracle, scores.tsql, scores.postgres].sort((a, b) => b - a);
+    const bestUnknown = rankedUnknown[0] ?? 0;
+    if (bestUnknown > 0 || pathLooksOracle(filePath)) {
+      // Fall through to content / path scoring for SQL-like extensions such as .tps.
+    } else {
+      return {
+        dialect: resolvedFallback,
+        confidence: resolvedFallback === "generic" ? 35 : 60,
+        scores,
+      };
+    }
   }
 
   const ranked = [scores.oracle, scores.tsql, scores.postgres].sort((a, b) => b - a);
@@ -127,6 +155,9 @@ export function detectDialectDetailed(
   const second = ranked[1] ?? 0;
 
   if (best === 0) {
+    if (pathLooksOracle(filePath)) {
+      return { dialect: "oracle", confidence: 70, scores };
+    }
     return {
       dialect: resolvedFallback,
       confidence: resolvedFallback === "generic" ? 35 : 55,

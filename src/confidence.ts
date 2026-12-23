@@ -30,11 +30,12 @@ function levelFor(score: number, thresholds: { high: number; medium: number }): 
 function strategyFor(
   level: SqlMappingConfidence["level"],
   dynamicSqlCount: number,
+  syntaxAnomalies: number,
 ): SqlRecommendedStrategy {
   if (level === "low" || dynamicSqlCount > 0) {
     return "read-source-directly";
   }
-  if (level === "medium") {
+  if (level === "medium" || syntaxAnomalies > 0) {
     return "verify-flagged-in-source";
   }
   return "use-graph";
@@ -57,7 +58,11 @@ export function estimateSqlMappingConfidence(
     | "unresolvedReferences"
     | "syntaxAnomalies"
     | "dialectConfidence"
-  > & { statementCount?: number; mappedStatementCount?: number },
+  > & {
+    statementCount?: number;
+    mappedStatementCount?: number;
+    unmappedDefinitions?: number;
+  },
   thresholds?: SqlConfidenceThresholds,
 ): SqlMappingConfidence {
   const resolved = resolveThresholds(thresholds);
@@ -65,8 +70,15 @@ export function estimateSqlMappingConfidence(
   const dynamicSqlCount = result.dynamicSql.length;
   const unresolvedReferences = result.unresolvedReferences.length;
   const syntaxAnomalies = result.syntaxAnomalies.length;
-  const totalStatements = result.statementCount ?? Math.max(result.dependencies.length, result.symbols.length, 1);
-  const mappedStatements = result.mappedStatementCount ?? result.dependencies.length + result.symbols.length;
+  const unmappedDefinitions = result.unmappedDefinitions ?? 0;
+  const includeCount = result.dependencies.filter((edge) => edge.kind === "includes").length;
+  const rawTotal = result.statementCount ?? Math.max(result.dependencies.length, result.symbols.length, 0);
+  const rawMapped = result.mappedStatementCount ?? result.dependencies.length + result.symbols.length;
+  const totalStatements = Math.max(rawTotal, 0);
+  const mappedStatements = Math.min(Math.max(rawMapped, 0), Math.max(totalStatements, rawMapped > 0 && totalStatements === 0 ? rawMapped : totalStatements));
+  const safeMapped = totalStatements === 0 ? 0 : Math.min(mappedStatements, totalStatements);
+  const safeTotal = totalStatements === 0 && (result.symbols.length > 0 || result.dependencies.length > 0) ? Math.max(safeMapped, 1) : totalStatements;
+  const consistentMapped = Math.min(safeMapped, safeTotal);
 
   let score = 100;
 
@@ -94,37 +106,52 @@ export function estimateSqlMappingConfidence(
   }
 
   if (syntaxAnomalies > 0) {
-    score -= Math.min(30, syntaxAnomalies * 15);
+    score -= Math.min(45, syntaxAnomalies * 15);
     for (const anomaly of result.syntaxAnomalies.slice(0, 5)) {
       reasons.push(anomaly.message);
     }
   }
 
-  if (result.symbols.length === 0 && result.dependencies.length === 0) {
-    score -= 15;
-    reasons.push("No SQL objects or dependencies were mapped");
+  if (unmappedDefinitions > 0) {
+    score -= Math.min(40, 15 + unmappedDefinitions * 5);
+    reasons.push(
+      `${unmappedDefinitions} major definition${unmappedDefinitions === 1 ? "" : "s"} could not be mapped`,
+    );
   }
 
-  const coverage = totalStatements === 0 ? 1 : mappedStatements / Math.max(totalStatements, 1);
-  if (coverage < 0.35 && totalStatements >= 4) {
+  const mappedAnything = result.symbols.length > 0 || result.dependencies.length > 0;
+  if (!mappedAnything) {
+    score = Math.min(score, 35);
+    reasons.push("No SQL objects or dependencies were mapped");
+  } else if (includeCount > 0 && result.symbols.every((symbol) => symbol.kind === "script")) {
+    reasons.push(`Resolved ${includeCount} SQL*Plus include${includeCount === 1 ? "" : "s"}`);
+  }
+
+  const coverage = safeTotal === 0 ? (mappedAnything ? 1 : 0) : consistentMapped / Math.max(safeTotal, 1);
+  if (coverage < 0.35 && safeTotal >= 4) {
     score -= 10;
     reasons.push("Low statement-to-graph coverage");
   }
 
+  if (unmappedDefinitions > 0 || syntaxAnomalies > 0) {
+    score = Math.min(score, 79);
+  }
+
   const finalScore = clampScore(score);
-  const level = levelFor(finalScore, resolved);
+  const level = !mappedAnything ? "low" : levelFor(finalScore, resolved);
+  const adjustedScore = !mappedAnything ? Math.min(finalScore, resolved.medium - 1) : finalScore;
   if (reasons.length === 0) {
     reasons.push("Static SQL mapping completed without flagged uncertainty");
   }
 
   return {
-    score: finalScore,
-    ratio: Number((finalScore / 100).toFixed(2)),
+    score: clampScore(adjustedScore),
+    ratio: Number((clampScore(adjustedScore) / 100).toFixed(2)),
     level,
-    recommendedStrategy: strategyFor(level, dynamicSqlCount),
+    recommendedStrategy: strategyFor(level, dynamicSqlCount, syntaxAnomalies),
     metrics: {
-      totalStatements,
-      mappedStatements,
+      totalStatements: safeTotal,
+      mappedStatements: consistentMapped,
       dynamicSqlCount,
       unresolvedReferences,
       syntaxAnomalies,
@@ -183,6 +210,9 @@ export function summarizeMappingConfidence(
   if (results.some((item) => item.dialect === "generic")) {
     summary.reasons.push("One or more files used the generic dialect fallback");
   }
+  if (summary.metrics.mappedStatements > summary.metrics.totalStatements) {
+    summary.metrics.mappedStatements = summary.metrics.totalStatements;
+  }
   return summary;
 }
 
@@ -190,12 +220,13 @@ export function formatMappingConfidenceReport(
   summary: SqlMappingConfidence,
   files: ReadonlyArray<{ filePath: string; confidence: SqlMappingConfidence }> = [],
 ): string {
+  const mapped = Math.min(summary.metrics.mappedStatements, summary.metrics.totalStatements);
   const lines = [
     "SQL mapping confidence",
     `score: ${summary.score}/100 (${summary.ratio})`,
     `level: ${summary.level}`,
     `strategy: ${summary.recommendedStrategy}`,
-    `statements: ${summary.metrics.mappedStatements}/${summary.metrics.totalStatements}`,
+    `statements: ${mapped}/${summary.metrics.totalStatements}`,
     `dynamic SQL: ${summary.metrics.dynamicSqlCount}`,
     `unresolved: ${summary.metrics.unresolvedReferences}`,
     `anomalies: ${summary.metrics.syntaxAnomalies}`,

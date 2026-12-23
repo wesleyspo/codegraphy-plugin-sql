@@ -8,7 +8,7 @@ import type {
   SqlPluginOptions,
 } from "./types.js";
 
-const DEFAULT_EXTENSIONS = new Set([".sql", ".pks", ".pkb", ".pls", ".plb", ".prc", ".fnc", ".trg"]);
+const DEFAULT_EXTENSIONS = new Set([".sql", ".pks", ".pkb", ".pls", ".plb", ".prc", ".fnc", ".trg", ".tps", ".tpb"]);
 const SKIP_DIRECTORIES = new Set([".git", "node_modules", "dist", "coverage", ".codegraphy"]);
 
 async function collectSqlFiles(rootDir: string, extensions: Set<string>): Promise<string[]> {
