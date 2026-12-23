@@ -14,6 +14,9 @@ These scripts are synthetic fixtures for `codegraphy-plugin-sql`. They use a gen
 | `oracle/sales_mv.sql` | Oracle SQL | Materialized view with arithmetic `/ CASE ... END` and `USING ENFORCED CONSTRAINTS` |
 | `oracle/order_audit.trg` | Oracle PL/SQL | Trigger |
 | `oracle/master_install.sql` | SQL*Plus | `@` / `@@` include graph |
+| `oracle/master_spaces.sql` | SQL*Plus | Include paths with spaces |
+| `oracle/standalone_decl.sql` | Oracle PL/SQL | Standalone procedure/function declaration sections |
+| `oracle/my_type_combined.sql` | Oracle PL/SQL | Combined `TYPE` + `TYPE BODY`, constructor overloads, nested member procedure |
 | `oracle/includes/*.sql` | Oracle SQL | Included leaf scripts |
 | `tsql/warehouse_batch.sql` | SQL Server T-SQL | `GO` batches, procedures, views, CTEs, `MERGE`, `sp_executesql` |
 | `postgres/warehouse_api.sql` | PostgreSQL / Aurora PL/pgSQL | Dollar quotes, overloads, `OPEN ... FOR EXECUTE`, triggers, views |

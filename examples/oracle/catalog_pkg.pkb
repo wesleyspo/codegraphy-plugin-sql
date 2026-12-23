@@ -1,5 +1,6 @@
 CREATE OR REPLACE PACKAGE BODY catalog_pkg AS
   g_item_cache catalog_cache;
+  g_extent geom_t;
 
   FUNCTION location_desc(p_id NUMBER) RETURN VARCHAR2 IS
     l_desc VARCHAR2(200);
@@ -29,6 +30,7 @@ CREATE OR REPLACE PACKAGE BODY catalog_pkg AS
   BEGIN
     OPEN l_cursor FOR v_sql USING p_id;
     l_box.union_in_situ();
+    g_extent.redefine_in_situ(1);
     p_list.extend;
     g_item_cache(p_id) := 1;
 

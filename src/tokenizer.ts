@@ -10,6 +10,7 @@ export type TokenType =
   | "string"
   | "slash"
   | "include"
+  | "dollar_end"
   | "other";
 
 export interface Token {
@@ -43,7 +44,7 @@ function isDollarTagPart(ch: string): boolean {
 }
 
 function isIncludePathPart(ch: string): boolean {
-  return /[A-Za-z0-9_./\\:@+-]/.test(ch);
+  return ch !== "\n" && ch !== "\r" && ch !== ";";
 }
 
 function peek(source: string, index: number): string {
@@ -275,6 +276,7 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
             }
           }
           index = closeAt + delimiter.length;
+          push("dollar_end", delimiter, line, column);
         } else {
           anomalies.push({ line: startLine, message: `Unclosed dollar-quoted block ${delimiter}` });
           for (const bodyCh of source.slice(index)) {
@@ -388,6 +390,7 @@ export function tokenizeSqlDetailed(source: string): TokenizeResult {
             path += advance();
           }
         }
+        path = path.replace(/^\s+|\s+$/g, "");
         if (looksLikeIncludePath(path)) {
           push("include", path, tokenLine, tokenColumn);
           continue;

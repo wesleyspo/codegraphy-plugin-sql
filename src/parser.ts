@@ -1107,6 +1107,7 @@ class SqlParser {
   private readonly syntaxAnomalies: SqlSyntaxAnomaly[];
   private readonly scopeStack: string[];
   private readonly localNames = new Set<string>();
+  private readonly packageNames = new Set<string>();
   private readonly routineSignatures = new Map<string, string>();
   private currentScopeId: string;
   private currentPackageId: string | undefined;
@@ -1119,6 +1120,8 @@ class SqlParser {
   private unmappedDefinitions = 0;
   private lastLine = 1;
   private routineDeclarationOnly = false;
+  private standaloneBodyComplete = false;
+  private inRoutineDeclaration = false;
   private usingBindMode = false;
   private currentStatementMapped = false;
 
@@ -1212,6 +1215,15 @@ class SqlParser {
         continue;
       }
 
+      if (token.type === "dollar_end") {
+        const current = this.symbolsById.get(this.currentScopeId);
+        if (current && (current.kind === "procedure" || current.kind === "function") && current.containerId === undefined) {
+          this.standaloneBodyComplete = true;
+        }
+        this.index += 1;
+        continue;
+      }
+
       if (token.type === "include") {
         this.parseInclude(token);
         continue;
@@ -1251,6 +1263,7 @@ class SqlParser {
         if (next !== "TRANSACTION" && next !== "TRAN" && next !== "WORK") {
           this.beginDepth += 1;
           this.routineDeclarationOnly = false;
+          this.inRoutineDeclaration = false;
         }
         this.index += 1;
         continue;
@@ -1362,6 +1375,10 @@ class SqlParser {
         continue;
       }
 
+      if (this.tryParseNestedRoutine()) {
+        continue;
+      }
+
       if (this.tryParseTypeMember()) {
         continue;
       }
@@ -1381,6 +1398,10 @@ class SqlParser {
 
       if (CONTROL_STATEMENTS.has(token.upper) && token.type === "word") {
         this.index += 1;
+        continue;
+      }
+
+      if (this.tryParseQualifiedCall()) {
         continue;
       }
 
@@ -1506,10 +1527,10 @@ class SqlParser {
     const current = this.symbolsById.get(this.currentScopeId);
     if (!current) return;
     if ((current.kind === "procedure" || current.kind === "function") && this.beginDepth === 0) {
-      const standalone = current.containerId === undefined;
-      if (this.routineDeclarationOnly || standalone) {
+      if (this.routineDeclarationOnly || this.standaloneBodyComplete) {
         this.popScope(line);
         this.routineDeclarationOnly = false;
+        this.standaloneBodyComplete = false;
       }
     }
   }
@@ -1544,8 +1565,11 @@ class SqlParser {
     this.currentPackageId = undefined;
     this.currentTypeId = undefined;
     this.routineDeclarationOnly = false;
+    this.standaloneBodyComplete = false;
+    this.inRoutineDeclaration = false;
     this.usingBindMode = false;
     this.localNames.clear();
+    this.packageNames.clear();
   }
 
   private handleEnd(): void {
@@ -1788,6 +1812,7 @@ class SqlParser {
     }
     this.ctes.clear();
     this.routineDeclarationOnly = false;
+    this.inRoutineDeclaration = kind === "procedure" || kind === "function";
 
     if (packageBody) {
       this.addDependency(symbolId, qualified.name.id, "implements", createLine);
@@ -1881,6 +1906,9 @@ class SqlParser {
     const params = extractParameterSignature(this.tokens, this.index);
     this.index = Math.max(this.index, params.next);
     this.localNames.clear();
+    for (const name of this.packageNames) {
+      this.localNames.add(name);
+    }
     for (const name of params.names) {
       this.localNames.add(name);
     }
@@ -1919,6 +1947,7 @@ class SqlParser {
       }
     }
     this.routineDeclarationOnly = !expectsBody;
+    this.inRoutineDeclaration = expectsBody;
   }
 
   private parseFromList(kind: SqlEdgeKind): void {
@@ -2327,8 +2356,92 @@ class SqlParser {
     }
   }
 
+  private currentIsRoutine(): boolean {
+    const current = this.symbolsById.get(this.currentScopeId);
+    return current?.kind === "procedure" || current?.kind === "function";
+  }
+
+  private hasRoutineBase(baseId: string): boolean {
+    return this.symbols.some((symbol) => {
+      if (symbol.kind !== "procedure" && symbol.kind !== "function") {
+        return false;
+      }
+      return symbol.id === baseId || symbol.id.startsWith(`${baseId}(`);
+    });
+  }
+
+  private tryParseNestedRoutine(): boolean {
+    if (!this.currentIsRoutine() || this.beginDepth > 0 || !this.inRoutineDeclaration) {
+      return false;
+    }
+    const token = this.current();
+    if (!token || token.type !== "word" || (token.upper !== "PROCEDURE" && token.upper !== "FUNCTION")) {
+      return false;
+    }
+    const kind = token.upper === "FUNCTION" ? "function" : "procedure";
+    const startIndex = this.index;
+    this.index += 1;
+    const qualified = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
+    if (!qualified) {
+      this.index = startIndex;
+      return false;
+    }
+    this.index = qualified.next;
+    const params = extractParameterSignature(this.tokens, this.index);
+    this.index = Math.max(this.index, params.next);
+    for (const name of params.names) {
+      this.localNames.add(name);
+    }
+    const parentId = this.currentScopeId;
+    const memberId = this.allocateRoutineId(`${parentId}.${qualified.name.name}`, params.signature, token.line);
+    const symbol: SqlSymbol = {
+      id: memberId,
+      name: qualified.name.name,
+      kind,
+      line: token.line,
+      startLine: token.line,
+      endLine: token.line,
+      dialect: this.dialect,
+      qualifiedName: memberId,
+      containerId: parentId,
+    };
+    const signature = this.captureSignature(startIndex);
+    if (signature) symbol.signature = signature;
+    this.addSymbol(symbol);
+    this.markMapped();
+    this.pushScope(memberId);
+    this.routineDeclarationOnly = false;
+    this.standaloneBodyComplete = false;
+    this.inRoutineDeclaration = true;
+    return true;
+  }
+
+  private tryParseQualifiedCall(): boolean {
+    const token = this.current();
+    if (!isNameToken(token)) {
+      return false;
+    }
+    const qualified = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
+    if (!qualified || qualified.name.parts.length < 2) {
+      return false;
+    }
+    if (this.tokens[qualified.next]?.type !== "lparen") {
+      return false;
+    }
+    if (this.isLocalMethodCall(qualified.name) || isExcludedName(qualified.name.name, this.ctes)) {
+      this.index = qualified.next;
+      return true;
+    }
+    if (!BUILTIN_ROUTINES.has(qualified.name.name.toUpperCase())) {
+      this.addQualifiedDependency(this.currentScopeId, qualified.name, "calls");
+      this.markMapped();
+    }
+    this.index = qualified.next;
+    return true;
+  }
+
   private tryParseTypeMember(): boolean {
-    if (!this.inTypeScope()) {
+    if (!this.inTypeScope() || this.currentIsRoutine()) {
       return false;
     }
     const token = this.current();
@@ -2384,7 +2497,7 @@ class SqlParser {
     }
     const typeId = this.currentTypeId ?? qualified.name.id;
     let baseId = `${typeId.replace(/\.body$/, "")}.${qualified.name.name}`;
-    if (typeId.endsWith(".body") && this.symbolsById.has(baseId)) {
+    if (typeId.endsWith(".body") && this.hasRoutineBase(baseId)) {
       baseId = `${typeId}.${qualified.name.name}`;
     }
     const memberId = this.allocateRoutineId(baseId, params.signature, token.line);
@@ -2406,6 +2519,7 @@ class SqlParser {
     this.markMapped();
     this.pushScope(memberId);
     this.routineDeclarationOnly = this.inTypeSpecScope();
+    this.inRoutineDeclaration = !this.inTypeSpecScope();
     return true;
   }
 
@@ -2434,7 +2548,11 @@ class SqlParser {
     }
     const next = this.tokens[this.index + 1];
     if (next && (next.type === "word" || next.type === "identifier" || next.upper === "CONSTANT")) {
-      this.localNames.add(normalizePart(token.value));
+      const name = normalizePart(token.value);
+      this.localNames.add(name);
+      if (current.kind === "package" || current.kind === "package_body") {
+        this.packageNames.add(name);
+      }
     }
     return false;
   }
@@ -2442,7 +2560,7 @@ class SqlParser {
   private isLocalMethodCall(name: QualifiedName): boolean {
     if (name.parts.length >= 2) {
       const owner = name.parts[0] ?? "";
-      if (this.localNames.has(owner) || owner === "self") {
+      if (this.localNames.has(owner) || this.packageNames.has(owner) || owner === "self") {
         return true;
       }
       if (COLLECTION_METHODS.has(name.name.toUpperCase()) && name.parts.length === 2) {

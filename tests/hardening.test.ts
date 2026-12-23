@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { summarizeMappingConfidence } from "../src/confidence.js";
 import { detectDialect } from "../src/dialect.js";
 import { parseSqlFile } from "../src/parser.js";
 import { tokenizeSql } from "../src/tokenizer.js";
@@ -36,6 +37,17 @@ describe("tokenizer hardening", () => {
       "seed.sql",
     ]);
     expect(tokens.some((token) => token.value === "@@ROWCOUNT")).toBe(true);
+  });
+
+  it("keeps SQL*Plus include paths that contain spaces", () => {
+    const tokens = tokenizeSql(
+      ['@"C:\\My Folder\\script.sql"', "@C:\\Users\\dev\\Desktop\\App DB\\script.sql", "@@rel folder/file.sql"].join("\n"),
+    );
+    expect(tokens.filter((token) => token.type === "include").map((token) => token.value)).toEqual([
+      "C:\\My Folder\\script.sql",
+      "C:\\Users\\dev\\Desktop\\App DB\\script.sql",
+      "rel folder/file.sql",
+    ]);
   });
 });
 
@@ -92,6 +104,7 @@ describe("Oracle model scripts", () => {
     const keys = dependencyKeys(result);
     expect(keys.some((key) => key.endsWith("|reads|sales_order"))).toBe(true);
     expect(keys.some((key) => key.endsWith("|reads|customer"))).toBe(true);
+    expect(keys.some((key) => key.endsWith("|calls|pricing_pkg.unit_price"))).toBe(true);
     expect(keys.some((key) => key.includes("|enforced"))).toBe(false);
     expect(keys.some((key) => key.endsWith("|reads|sales_order"))).toBe(true);
     expect(keys.some((key) => key.includes("|calls|sales_order"))).toBe(false);
@@ -110,6 +123,7 @@ describe("Oracle model scripts", () => {
     expect(keys.some((key) => key.includes("|calls|p_list") || key.includes(".extend"))).toBe(false);
     expect(keys.some((key) => key.includes("g_item_cache"))).toBe(false);
     expect(keys.some((key) => key.endsWith("|calls|catalog_pkg.archive_item"))).toBe(true);
+    expect(keys.some((key) => key.includes("redefine_in_situ"))).toBe(false);
     expect(keys.some((key) => key.endsWith("|writes|item_archive_tmp") || key.endsWith("|writes|item_archive"))).toBe(true);
   });
 
@@ -223,5 +237,66 @@ describe("confidence calibration", () => {
 
     const mapped = parseExample("examples/oracle/sales_mv.sql");
     expect(mapped.confidence.metrics.mappedStatements).toBeLessThanOrEqual(mapped.confidence.metrics.totalStatements);
+  });
+
+  it("averages directory confidence instead of summing per-file penalties", () => {
+    const clean = parseSqlFile("a.sql", "CREATE VIEW dbo.v AS SELECT id FROM dbo.orders;", {
+      defaultDialect: "tsql",
+      defaultSchema: "dbo",
+    });
+    const dirty = parseSqlFile(
+      "bad.pkb",
+      "CREATE OR REPLACE PACKAGE BODY p AS PROCEDURE broken IS BEGIN NULL; PROCEDURE ok IS BEGIN NULL; END; END; /",
+    );
+    const summary = summarizeMappingConfidence([clean, clean, clean, clean, dirty]);
+    expect(summary.score).toBeGreaterThan(70);
+    expect(summary.level).not.toBe("low");
+    expect(summary.reasons.some((reason) => /anomal/i.test(reason))).toBe(true);
+  });
+});
+
+describe("standalone routines, nested type members, and spaced includes", () => {
+  it("keeps standalone Oracle procedures and functions open through declaration sections", () => {
+    const result = parseExample("examples/oracle/standalone_decl.sql");
+    const proc = result.symbols.find((symbol) => symbol.name === "sync_item");
+    const fn = result.symbols.find((symbol) => symbol.name === "item_count");
+    expect(proc?.endLine).toBeGreaterThan((proc?.startLine ?? 0) + 5);
+    expect(fn?.endLine).toBeGreaterThan((fn?.startLine ?? 0) + 3);
+    expect(dependencyKeys(result).some((key) => key.startsWith("sync_item|") && key.endsWith("|reads|catalog_item"))).toBe(
+      true,
+    );
+    expect(dependencyKeys(result).some((key) => key.startsWith("item_count|") && key.endsWith("|reads|catalog_item"))).toBe(
+      true,
+    );
+  });
+
+  it("closes TYPE spec constructors and keeps nested TYPE BODY helpers inside the member", () => {
+    const result = parseExample("examples/oracle/my_type_combined.sql");
+    const specConstructors = result.symbols.filter(
+      (symbol) => symbol.name === "my_type" && symbol.containerId === "my_type",
+    );
+    expect(specConstructors).toHaveLength(2);
+    expect(specConstructors.every((symbol) => symbol.endLine === symbol.startLine)).toBe(true);
+    expect(result.symbols.some((symbol) => symbol.name === "later_fn")).toBe(true);
+    expect(result.symbols.some((symbol) => symbol.name === "inner_helper")).toBe(true);
+    expect(result.syntaxAnomalies).toEqual([]);
+    const outer = result.symbols.find((symbol) => symbol.name === "outer_fn" && symbol.containerId === "my_type.body");
+    const later = result.symbols.find((symbol) => symbol.name === "later_fn" && symbol.containerId === "my_type.body");
+    expect(outer?.endLine).toBeLessThan(later?.startLine ?? 0);
+  });
+
+  it("extracts qualified SELECT-list calls from a materialized view", () => {
+    const result = parseExample("examples/oracle/sales_mv.sql");
+    expect(dependencyKeys(result).some((key) => key.endsWith("|calls|pricing_pkg.unit_price"))).toBe(true);
+  });
+
+  it("maps quoted and unquoted include paths that contain spaces", () => {
+    const result = parseExample("examples/oracle/master_spaces.sql");
+    const targets = result.dependencies.filter((edge) => edge.kind === "includes").map((edge) => edge.targetId);
+    expect(targets).toEqual([
+      "C:/My Folder/script.sql",
+      "C:/Users/dev/Desktop/App DB/script.sql",
+      "rel folder/file.sql",
+    ]);
   });
 });

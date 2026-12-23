@@ -198,22 +198,59 @@ export function summarizeMappingConfidence(
     mappedStatementCount: results.reduce((sum, item) => sum + item.confidence.metrics.mappedStatements, 0),
   };
 
-  const summary = estimateSqlMappingConfidence(merged, thresholds);
+  const resolved = resolveThresholds(thresholds);
+  const totalWeight = results.reduce(
+    (sum, item) => sum + Math.max(item.confidence.metrics.totalStatements, 1),
+    0,
+  );
+  const weightedScore = Math.round(
+    results.reduce(
+      (sum, item) => sum + item.confidence.score * Math.max(item.confidence.metrics.totalStatements, 1),
+      0,
+    ) / Math.max(totalWeight, 1),
+  );
   const lowFiles = results.filter((item) => item.confidence.level === "low").length;
+  const mediumFiles = results.filter((item) => item.confidence.level === "medium").length;
   const dynamicFiles = results.filter((item) => item.dynamicSql.length > 0).length;
-  if (lowFiles > 0) {
-    summary.reasons.push(`${lowFiles} file${lowFiles === 1 ? "" : "s"} scored low confidence`);
-  }
+  const anomalyFiles = results.filter((item) => item.syntaxAnomalies.length > 0).length;
+  const reasons: string[] = [];
   if (dynamicFiles > 0) {
-    summary.reasons.push(`${dynamicFiles} file${dynamicFiles === 1 ? "" : "s"} contain dynamic SQL`);
+    reasons.push(`${dynamicFiles} file${dynamicFiles === 1 ? "" : "s"} contain dynamic SQL`);
+  }
+  if (anomalyFiles > 0) {
+    reasons.push(`${anomalyFiles} file${anomalyFiles === 1 ? "" : "s"} contain syntax anomalies`);
+  }
+  if (lowFiles > 0) {
+    reasons.push(`${lowFiles} file${lowFiles === 1 ? "" : "s"} scored low confidence`);
+  }
+  if (mediumFiles > 0) {
+    reasons.push(`${mediumFiles} file${mediumFiles === 1 ? "" : "s"} scored medium confidence`);
   }
   if (results.some((item) => item.dialect === "generic")) {
-    summary.reasons.push("One or more files used the generic dialect fallback");
+    reasons.push("One or more files used the generic dialect fallback");
   }
-  if (summary.metrics.mappedStatements > summary.metrics.totalStatements) {
-    summary.metrics.mappedStatements = summary.metrics.totalStatements;
+  if (reasons.length === 0) {
+    reasons.push("Static SQL mapping completed without flagged uncertainty");
   }
-  return summary;
+
+  const score = clampScore(weightedScore);
+  const level = levelFor(score, resolved);
+  const mappedStatements = Math.min(merged.mappedStatementCount, merged.statementCount);
+  return {
+    score,
+    ratio: Number((score / 100).toFixed(2)),
+    level,
+    recommendedStrategy: strategyFor(level, dynamicFiles, anomalyFiles),
+    metrics: {
+      totalStatements: merged.statementCount,
+      mappedStatements,
+      dynamicSqlCount: merged.dynamicSql.length,
+      unresolvedReferences: merged.unresolvedReferences.length,
+      syntaxAnomalies: merged.syntaxAnomalies.length,
+      dialectConfidence: merged.dialectConfidence,
+    },
+    reasons,
+  };
 }
 
 export function formatMappingConfidenceReport(
