@@ -1,0 +1,128 @@
+{
+  "name": "codegraphy-plugin-sql",
+  "version": "0.2.0",
+  "description": "Multi-dialect SQL static analysis plugin for CodeGraphy (Oracle PL/SQL, SQL Server T-SQL, PostgreSQL / Amazon Aurora PL/pgSQL)",
+  "license": "MIT",
+  "author": "Wesley Silva de Oliveira",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "prompts",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "codegraphy-plugin-sql-audit": "./dist/cli.js"
+  },
+  "engines": {
+    "node": "^22.14.0 || >=23.6.0"
+  },
+  "keywords": [
+    "codegraphy",
+    "codegraphy-plugin",
+    "sql",
+    "plsql",
+    "tsql",
+    "plpgsql",
+    "oracle",
+    "sql-server",
+    "postgresql",
+    "aurora",
+    "static-analysis",
+    "dependency-graph"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wesleyspo/codegraphy-plugin-sql.git"
+  },
+  "homepage": "https://github.com/wesleyspo/codegraphy-plugin-sql#readme",
+  "bugs": {
+    "url": "https://github.com/wesleyspo/codegraphy-plugin-sql/issues"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@codegraphy-dev/plugin-api": ">=8.0.0"
+  },
+  "devDependencies": {
+    "@codegraphy-dev/plugin-api": "^8.0.0",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  },
+  "codegraphy": {
+    "plugins": [
+      {
+        "id": "codegraphy.sql",
+        "name": "SQL (Oracle PL/SQL, T-SQL, PL/pgSQL)",
+        "host": "core",
+        "entry": "./dist/index.js",
+        "apiVersion": "^4.0.0",
+        "data": {
+          "defaultOptions": {
+            "defaultDialect": "generic"
+          },
+          "updateImpact": {
+            "toggle": "reanalyze-plugin-files",
+            "defaultSetting": "reanalyze-plugin-files",
+            "settings": {
+              "defaultDialect": "reanalyze-plugin-files",
+              "defaultSchema": "reanalyze-plugin-files",
+              "extensions": "reanalyze-plugin-files",
+              "confidenceThresholds": "projection-only"
+            }
+          },
+          "supportedExtensions": [
+            ".sql",
+            ".pks",
+            ".pkb",
+            ".pls",
+            ".plb",
+            ".prc",
+            ".fnc",
+            ".trg"
+          ],
+          "sources": [
+            {
+              "id": "reads",
+              "name": "Reads",
+              "description": "FROM, JOIN, USING, and REFERENCES table reads"
+            },
+            {
+              "id": "writes",
+              "name": "Writes",
+              "description": "INSERT, UPDATE, DELETE, MERGE, and TRUNCATE writes"
+            },
+            {
+              "id": "calls",
+              "name": "Calls",
+              "description": "EXEC, EXECUTE, CALL, PERFORM, and routine invocations"
+            },
+            {
+              "id": "triggers_on",
+              "name": "Triggers On",
+              "description": "CREATE TRIGGER ... ON <table>"
+            },
+            {
+              "id": "implements",
+              "name": "Implements",
+              "description": "Oracle PACKAGE BODY implementing a PACKAGE specification"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
