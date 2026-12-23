@@ -17,6 +17,7 @@ These scripts are synthetic fixtures for `codegraphy-plugin-sql`. They use a gen
 | `oracle/master_spaces.sql` | SQL*Plus | Include paths with spaces |
 | `oracle/standalone_decl.sql` | Oracle PL/SQL | Standalone procedure/function declaration sections |
 | `oracle/my_type_combined.sql` | Oracle PL/SQL | Combined `TYPE` + `TYPE BODY`, constructor overloads, nested member procedure |
+| `oracle/type_case_nested.sql` | Oracle PL/SQL | Nested unnamed `END;` plus `CASE ... END CONNECT BY` inside a `TYPE BODY` |
 | `oracle/includes/*.sql` | Oracle SQL | Included leaf scripts |
 | `tsql/warehouse_batch.sql` | SQL Server T-SQL | `GO` batches, procedures, views, CTEs, `MERGE`, `sp_executesql` |
 | `postgres/warehouse_api.sql` | PostgreSQL / Aurora PL/pgSQL | Dollar quotes, overloads, `OPEN ... FOR EXECUTE`, triggers, views |

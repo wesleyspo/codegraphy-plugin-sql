@@ -290,6 +290,47 @@ describe("standalone routines, nested type members, and spaced includes", () => 
     expect(dependencyKeys(result).some((key) => key.endsWith("|calls|pricing_pkg.unit_price"))).toBe(true);
   });
 
+  it("does not treat CASE END CONNECT BY as a named END or close TYPE BODY early", () => {
+    const result = parseExample("examples/oracle/type_case_nested.sql");
+    expect(result.syntaxAnomalies).toEqual([]);
+    const body = result.symbols.find((symbol) => symbol.kind === "type_body");
+    const later = result.symbols.find((symbol) => symbol.name === "later_fn" && symbol.containerId === "hier_type.body");
+    expect(result.symbols.some((symbol) => symbol.name === "helper")).toBe(true);
+    expect(later).toBeDefined();
+    expect(body?.endLine).toBeGreaterThanOrEqual(later?.endLine ?? 0);
+  });
+
+  it("does not treat Oracle outer-join (+) markers as function calls", () => {
+    const result = parseSqlFile(
+      "oracle/outer_join.sql",
+      `
+CREATE VIEW v AS
+SELECT a.id, b.code
+  FROM t_a a, t_b b
+ WHERE a.id = b.a_id(+)
+   AND b.code (+) IS NOT NULL;
+`,
+    );
+    const keys = dependencyKeys(result);
+    expect(keys.some((key) => key.endsWith("|reads|t_a"))).toBe(true);
+    expect(keys.some((key) => key.endsWith("|reads|t_b"))).toBe(true);
+    expect(keys.some((key) => key.includes("|calls|"))).toBe(false);
+  });
+
+  it("records CREATE INDEX targets as reads rather than calls", () => {
+    const result = parseSqlFile(
+      "oracle/idx.sql",
+      `
+CREATE INDEX idx_mv ON "WHS"."MY_MV" (col1);
+CREATE UNIQUE INDEX idx_tbl ON schema.my_table (col1);
+`,
+    );
+    const keys = dependencyKeys(result);
+    expect(keys.some((key) => key.endsWith("|reads|whs.my_mv"))).toBe(true);
+    expect(keys.some((key) => key.endsWith("|reads|schema.my_table"))).toBe(true);
+    expect(keys.some((key) => key.includes("|calls|"))).toBe(false);
+  });
+
   it("maps quoted and unquoted include paths that contain spaces", () => {
     const result = parseExample("examples/oracle/master_spaces.sql");
     const targets = result.dependencies.filter((edge) => edge.kind === "includes").map((edge) => edge.targetId);

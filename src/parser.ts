@@ -34,6 +34,7 @@ const CREATE_MODIFIERS = new Set([
   "GLOBAL",
   "LOCAL",
   "UNIQUE",
+  "BITMAP",
   "CLUSTERED",
   "NONCLUSTERED",
   "EDITIONABLE",
@@ -212,6 +213,31 @@ const TYPE_MEMBER_PREFIXES = new Set([
 ]);
 
 const PARAM_MODES = new Set(["IN", "OUT", "INOUT", "NOCOPY"]);
+
+const CASE_END_FOLLOWERS = new Set([
+  "CONNECT",
+  "START",
+  "WHERE",
+  "GROUP",
+  "ORDER",
+  "HAVING",
+  "UNION",
+  "INTERSECT",
+  "MINUS",
+  "FROM",
+  "INTO",
+  "AS",
+  "AND",
+  "OR",
+  "ON",
+  "USING",
+  "FETCH",
+  "OFFSET",
+  "LIMIT",
+  "WHEN",
+  "THEN",
+  "ELSE",
+]);
 
 const EXCLUDED_NAMES = new Set([
   "DUAL",
@@ -1114,6 +1140,7 @@ class SqlParser {
   private currentTypeId: string | undefined;
   private index = 0;
   private beginDepth = 0;
+  private caseDepth = 0;
   private parenDepth = 0;
   private statementCount = 0;
   private mappedStatementCount = 0;
@@ -1254,6 +1281,12 @@ class SqlParser {
 
       if (token.type === "comma" && this.inTypeSpecScope() && this.parenDepth === 1) {
         this.closeTypeSpecMemberIfNeeded(token.line);
+        this.index += 1;
+        continue;
+      }
+
+      if (token.upper === "CASE" && token.type === "word") {
+        this.caseDepth += 1;
         this.index += 1;
         continue;
       }
@@ -1561,6 +1594,7 @@ class SqlParser {
     this.closeAllScopes(line);
     this.ctes.clear();
     this.beginDepth = 0;
+    this.caseDepth = 0;
     this.parenDepth = 0;
     this.currentPackageId = undefined;
     this.currentTypeId = undefined;
@@ -1577,7 +1611,16 @@ class SqlParser {
     this.index += 1;
     const closer = this.current()?.upper;
     if (closer === "IF" || closer === "LOOP" || closer === "CASE" || closer === "WHILE" || closer === "FOR") {
+      if (closer === "CASE" && this.caseDepth > 0) {
+        this.caseDepth -= 1;
+      }
       this.index += 1;
+      return;
+    }
+    if (this.caseDepth > 0 || (closer !== undefined && CASE_END_FOLLOWERS.has(closer))) {
+      if (this.caseDepth > 0) {
+        this.caseDepth -= 1;
+      }
       return;
     }
     if (this.beginDepth > 0) {
@@ -1740,6 +1783,11 @@ class SqlParser {
       kind = "materialized_view";
     }
 
+    if (typeToken.upper === "INDEX") {
+      this.parseCreateIndex(createLine);
+      return;
+    }
+
     if (typeToken.upper === "PACKAGE") {
       this.index += 1;
       if (this.current()?.upper === "BODY") {
@@ -1827,6 +1875,32 @@ class SqlParser {
 
     if (kind === "trigger") {
       this.parseTriggerHeader(symbolId);
+    }
+  }
+
+  private parseCreateIndex(createLine: number): void {
+    this.index += 1;
+    const indexName = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
+    if (indexName) {
+      this.index = indexName.next;
+    }
+    const limit = Math.min(this.tokens.length, this.index + 24);
+    while (this.index < limit) {
+      if (this.current()?.upper === "ON") {
+        this.index += 1;
+        const target = readQualifiedName(this.tokens, this.index, this.dialect, this.defaultSchema);
+        if (target && !isExcludedName(target.name.name, this.ctes) && !isTemporaryName(target.name.name)) {
+          this.addQualifiedDependency(this.currentScopeId, target.name, "reads");
+          this.markMapped();
+          this.index = target.next;
+        }
+        return;
+      }
+      if (this.current()?.type === "semicolon" || this.current()?.type === "slash") {
+        this.syntaxAnomalies.push({ line: createLine, message: "Truncated CREATE INDEX statement" });
+        return;
+      }
+      this.index += 1;
     }
   }
 
@@ -2416,6 +2490,12 @@ class SqlParser {
     return true;
   }
 
+  private isOuterJoinMarker(lparenIndex: number): boolean {
+    const first = this.tokens[lparenIndex + 1];
+    const second = this.tokens[lparenIndex + 2];
+    return first?.value === "+" && second?.type === "rparen";
+  }
+
   private tryParseQualifiedCall(): boolean {
     const token = this.current();
     if (!isNameToken(token)) {
@@ -2426,6 +2506,9 @@ class SqlParser {
       return false;
     }
     if (this.tokens[qualified.next]?.type !== "lparen") {
+      return false;
+    }
+    if (this.isOuterJoinMarker(qualified.next)) {
       return false;
     }
     if (this.isLocalMethodCall(qualified.name) || isExcludedName(qualified.name.name, this.ctes)) {
